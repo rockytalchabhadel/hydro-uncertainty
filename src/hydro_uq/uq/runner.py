@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -15,12 +16,51 @@ from hydro_uq.data import (
     detect_factor_columns,
     detect_q_columns,
     load_ensemble_data,
+    normalize_q_columns,
     resolve_n_jobs,
     scale_unit_spec,
 )
 from hydro_uq.uq.gam_spline import evaluate_gam_spline_unit
 from hydro_uq.uq.hierarchical import run_hierarchical_uq
 from hydro_uq.uq.random_forest import evaluate_random_forest_unit
+
+
+def _eval_nonlinear_task(task) -> Tuple[List[Dict], List[Dict], List[Dict]]:
+    scale_name, unit_val, q_var, df_unit, factors, config, run_rf, run_gam, inner_n_jobs = task
+    unit_meta = {"scale": scale_name, "temporal_unit": unit_val, "Q": q_var}
+    m_all: List[Dict] = []
+    imp_all: List[Dict] = []
+    inter_all: List[Dict] = []
+
+    if run_rf:
+        m_rows, imp_rows, inter_rows = evaluate_random_forest_unit(
+            df_unit, q_var, factors, config, n_jobs=inner_n_jobs
+        )
+        for r in m_rows:
+            r.update(unit_meta)
+        for r in imp_rows:
+            r.update(unit_meta)
+        for r in inter_rows:
+            r.update(unit_meta)
+        m_all.extend(m_rows)
+        imp_all.extend(imp_rows)
+        inter_all.extend(inter_rows)
+
+    if run_gam:
+        m_rows, imp_rows, inter_rows = evaluate_gam_spline_unit(
+            df_unit, q_var, factors, config, n_jobs=inner_n_jobs
+        )
+        for r in m_rows:
+            r.update(unit_meta)
+        for r in imp_rows:
+            r.update(unit_meta)
+        for r in inter_rows:
+            r.update(unit_meta)
+        m_all.extend(m_rows)
+        imp_all.extend(imp_rows)
+        inter_all.extend(inter_rows)
+
+    return m_all, imp_all, inter_all
 
 
 def _summarize_cv_metrics(metrics_df: pd.DataFrame) -> pd.DataFrame:
@@ -70,6 +110,7 @@ def run_uq_pipeline(
         print(f"[UQ] Loading dataset from {input_path}...")
         df = load_ensemble_data(input_path, q_vars=config.q_vars)
 
+    df = normalize_q_columns(df, q_vars=config.q_vars)
     factors = detect_factor_columns(df)
     if not factors:
         raise ValueError("No supported factor columns found (expected SSP, CM, BC/scenario, HM).")
@@ -80,7 +121,11 @@ def run_uq_pipeline(
     requested_scales = [s for s in ALL_SCALES if s in set(config.scales)]
 
     print(f"[UQ] Factors: {factors} | Q variables: {q_vars}")
-    print(f"[UQ] Methods: {requested_methods} | Scales: {requested_scales} | Workers: {n_jobs}")
+    print(
+        f"[UQ] Methods: {requested_methods} | Scales: {requested_scales} "
+        f"| CV: {config.cv_strategy} ({config.cv_folds}-fold, include_year={config.include_year_feature}) "
+        f"| Workers: {n_jobs}"
+    )
 
     print(f"[UQ] Aggregating daily ensemble data across {len(requested_scales)} temporal scales (year >= {config.start_year})...")
     aggregations = aggregate_temporal_scales(
@@ -130,41 +175,49 @@ def run_uq_pipeline(
                 unit_values = unit_values[: max(0, config.max_units_per_scale)]
 
             grouped_units = {u: grp for u, grp in df_scale.groupby(unit_col, sort=False)}
-            for unit_val in tqdm(unit_values, desc=f"  {scale_name}", leave=False):
+            unit_tasks = []
+            max_unit_rows = 0
+            for unit_val in unit_values:
                 df_unit = grouped_units.get(unit_val)
                 if df_unit is None or df_unit.empty:
                     continue
-
+                max_unit_rows = max(max_unit_rows, len(df_unit))
                 for q_var in q_vars:
-                    unit_meta = {"scale": scale_name, "temporal_unit": unit_val, "Q": q_var}
+                    keep_cols = list(
+                        dict.fromkeys([c for c in ([q_var, "year"] + factors) if c in df_unit.columns])
+                    )
+                    unit_tasks.append((scale_name, unit_val, q_var, df_unit[keep_cols]))
 
-                    if run_rf:
-                        m_rows, imp_rows, inter_rows = evaluate_random_forest_unit(
-                            df_unit, q_var, factors, config, n_jobs=n_jobs
-                        )
-                        for r in m_rows:
-                            r.update(unit_meta)
-                        for r in imp_rows:
-                            r.update(unit_meta)
-                        for r in inter_rows:
-                            r.update(unit_meta)
+            if not unit_tasks:
+                continue
+
+            # For many small units (annual/DOY), parallelize across units; for large
+            # multi-year units (monthly/seasonal), parallelize trees inside each unit.
+            use_unit_pool = n_jobs > 1 and len(unit_tasks) >= 8 and max_unit_rows <= 5000
+            if use_unit_pool:
+                pool_tasks = [
+                    (sc, uv, qv, d_u, factors, config, run_rf, run_gam, 1)
+                    for sc, uv, qv, d_u in unit_tasks
+                ]
+                chunksize = max(1, len(pool_tasks) // (n_jobs * 4))
+                with ProcessPoolExecutor(max_workers=n_jobs) as executor:
+                    for m_rows, imp_rows, inter_rows in tqdm(
+                        executor.map(_eval_nonlinear_task, pool_tasks, chunksize=chunksize),
+                        total=len(pool_tasks),
+                        desc=f"  {scale_name}",
+                        leave=False,
+                    ):
                         metric_rows.extend(m_rows)
                         importance_rows.extend(imp_rows)
                         interaction_rows.extend(inter_rows)
-
-                    if run_gam:
-                        m_rows, imp_rows, inter_rows = evaluate_gam_spline_unit(
-                            df_unit, q_var, factors, config, n_jobs=n_jobs
-                        )
-                        for r in m_rows:
-                            r.update(unit_meta)
-                        for r in imp_rows:
-                            r.update(unit_meta)
-                        for r in inter_rows:
-                            r.update(unit_meta)
-                        metric_rows.extend(m_rows)
-                        importance_rows.extend(imp_rows)
-                        interaction_rows.extend(inter_rows)
+            else:
+                for sc, uv, qv, d_u in tqdm(unit_tasks, desc=f"  {scale_name}", leave=False):
+                    m_rows, imp_rows, inter_rows = _eval_nonlinear_task(
+                        (sc, uv, qv, d_u, factors, config, run_rf, run_gam, n_jobs)
+                    )
+                    metric_rows.extend(m_rows)
+                    importance_rows.extend(imp_rows)
+                    interaction_rows.extend(inter_rows)
 
         metrics_df = pd.DataFrame(metric_rows)
         summary_df = _summarize_cv_metrics(metrics_df)

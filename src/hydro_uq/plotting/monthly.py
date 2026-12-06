@@ -18,7 +18,7 @@ from hydro_uq.config import (
     DEFAULT_PERIODS,
     MONTH_LABELS,
 )
-from hydro_uq.data import normalize_ensemble_columns
+from hydro_uq.data import normalize_ensemble_columns, resolve_station_label
 from hydro_uq.plotting.style import configure_theme
 
 
@@ -228,7 +228,7 @@ def plot_monthly_climatologies(
     for q_var in q_vars:
         if q_var not in df_norm.columns:
             continue
-        station_label = station_map.get(q_var, q_var)
+        station_label = resolve_station_label(q_var, station_map, df_norm.attrs.get("q_source_map"))
         monthly = _extract_monthly_stats(df_norm, q_var, period_cfg)
         for metric_key, metric_label, file_stem in MONTHLY_METRICS:
             out_file = out_path / f"{file_stem}_{q_var}.png"

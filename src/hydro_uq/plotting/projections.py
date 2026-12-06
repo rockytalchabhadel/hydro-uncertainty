@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 from hydro_uq.config import BC_DESIRED_ORDER, BC_DISPLAY_LABELS, SSP_COLORS
-from hydro_uq.data import normalize_ensemble_columns
+from hydro_uq.data import normalize_ensemble_columns, resolve_station_label
 from hydro_uq.plotting.style import configure_theme
 
 
@@ -124,7 +124,7 @@ def plot_annual_trajectories(
     for q_var in q_vars:
         if q_var not in df_norm.columns:
             continue
-        station_label = station_map.get(q_var, q_var)
+        station_label = resolve_station_label(q_var, station_map, df_norm.attrs.get("q_source_map"))
 
         for metric in metrics:
             tag = _metric_tag(metric)

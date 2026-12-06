@@ -14,6 +14,7 @@ import pandas as pd
 import seaborn as sns
 
 from hydro_uq.config import (
+    CANONICAL_Q_COL,
     EFFECT_COLORS,
     EFFECT_DISPLAY_LABELS,
     FACTOR_DISPLAY_ORDER,
@@ -81,6 +82,18 @@ def load_csv_safe(path: Optional[Path]) -> pd.DataFrame:
 def normalize_model_key(series: pd.Series) -> pd.Series:
     """Map legacy 'gam_spline_ridge' to canonical 'gam_spline' for seamless compatibility."""
     return series.astype(str).replace({"gam_spline_ridge": "gam_spline"})
+
+
+def normalize_uq_q_column(df: pd.DataFrame) -> pd.DataFrame:
+    """Normalize a single subbasin Q* identifier (e.g. 'Q11') in UQ tables to canonical 'Q'."""
+    if df.empty or "Q" not in df.columns:
+        return df
+    unique_q = df["Q"].dropna().astype(str).unique()
+    if len(unique_q) == 1 and unique_q[0].startswith("Q") and unique_q[0] != CANONICAL_Q_COL:
+        out = df.copy()
+        out["Q"] = CANONICAL_Q_COL
+        return out
+    return df
 
 
 def build_effect_order(dataframes: List[pd.DataFrame]) -> Tuple[List[str], List[str], List[str]]:

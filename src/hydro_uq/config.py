@@ -7,6 +7,7 @@ from typing import Dict, List, Optional, Tuple
 
 
 DATE_COL = "date"
+CANONICAL_Q_COL = "Q"
 FACTOR_PRIORITY: List[str] = ["SSP", "CM", "BC", "scenario", "HM"]
 FACTOR_DISPLAY_ORDER: List[str] = ["HM", "CM", "BC", "SSP", "scenario"]
 
@@ -24,6 +25,14 @@ ALL_UQ_METHODS: List[str] = [
     "hierarchical",
     "random_forest",
     "gam_spline",
+]
+
+ALL_CV_STRATEGIES: List[str] = [
+    "trajectory",
+    "forcing",
+    "climate",
+    "year_block",
+    "kfold",
 ]
 
 SEASON_ORDER: List[str] = ["Winter", "Spring", "Summer", "Fall"]
@@ -135,6 +144,8 @@ class UQConfig:
     start_year: int = 2015
     min_samples: int = 24
     cv_folds: int = 5
+    cv_strategy: str = "trajectory"
+    include_year_feature: bool = False
     max_units_per_scale: Optional[int] = None
     n_jobs: Optional[int] = None
     cpu_fraction: float = 0.8

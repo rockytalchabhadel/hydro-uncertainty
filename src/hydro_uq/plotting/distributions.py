@@ -16,7 +16,12 @@ from hydro_uq.config import (
     CASE_SHORT_LABELS,
     DEFAULT_PERIODS,
 )
-from hydro_uq.data import detect_q_columns, load_ensemble_data, normalize_ensemble_columns
+from hydro_uq.data import (
+    detect_q_columns,
+    load_ensemble_data,
+    normalize_ensemble_columns,
+    resolve_station_label,
+)
 from hydro_uq.plotting.style import configure_theme
 
 
@@ -114,7 +119,7 @@ def plot_percentile_and_kde_distributions(
     for q_var in q_vars:
         if q_var not in df_norm.columns:
             continue
-        station_label = station_map.get(q_var, q_var)
+        station_label = resolve_station_label(q_var, station_map, df_norm.attrs.get("q_source_map"))
 
         fig = plt.figure(figsize=(14, 14))
         gs = fig.add_gridspec(3, 2, hspace=0.45, wspace=0.3)
@@ -238,11 +243,38 @@ def plot_multi_area_distributions(
             if c_idx == 0:
                 ax.set_ylabel(item["label"], fontsize=12, fontweight="bold")
 
-    fig.supxlabel("Streamflow (m³/s)", fontsize=13)
+    fig.tight_layout()
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    inv = fig.transFigure.inverted()
+    fig_h = fig.get_figheight()
+    x_center = 0.5 * (axes[0, 0].get_position().x0 + axes[0, -1].get_position().x1)
+    bottom_y = min(
+        inv.transform((0.0, ax.get_tightbbox(renderer).y0))[1]
+        for ax in axes[-1, :]
+    )
+
+    supxlabel = fig.supxlabel(
+        "Streamflow (m³/s)",
+        fontsize=13,
+        x=x_center,
+        y=bottom_y - 0.12 / fig_h,
+        va="top",
+    )
+    fig.canvas.draw()
+    label_bottom_y = inv.transform((0.0, supxlabel.get_window_extent(renderer).y0))[1]
+
     handles = [plt.Line2D([0], [0], color=CASE_COLORS[c], linewidth=2.2) for c in CASE_ORDER]
     labels = [CASE_SHORT_LABELS[c] for c in CASE_ORDER]
-    fig.legend(handles=handles, labels=labels, loc="lower center", ncol=len(CASE_ORDER), fontsize=9, frameon=True)
-    plt.tight_layout(rect=[0.02, 0.06, 1, 0.98])
+    fig.legend(
+        handles=handles,
+        labels=labels,
+        loc="upper center",
+        bbox_to_anchor=(x_center, label_bottom_y - 0.14 / fig_h),
+        ncol=len(CASE_ORDER),
+        fontsize=9,
+        frameon=True,
+    )
     kde_out = out_path / "Percentiles_CDF_comparison_all_areas.png"
     plt.savefig(kde_out, dpi=dpi, bbox_inches="tight")
     plt.close(fig)

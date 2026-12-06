@@ -7,8 +7,10 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
 from hydro_uq.config import (
+    ALL_CV_STRATEGIES,
     ALL_SCALES,
     ALL_UQ_METHODS,
+    CANONICAL_Q_COL,
     DEFAULT_STATION_NAMES,
     PlotConfig,
     UQConfig,
@@ -27,6 +29,8 @@ def _parse_station_names(pairs: Optional[Sequence[str]]) -> Dict[str, str]:
         if "=" in item:
             key, val = item.split("=", 1)
             mapping[key.strip()] = val.strip()
+        else:
+            mapping[CANONICAL_Q_COL] = item.strip()
     return mapping
 
 
@@ -49,7 +53,7 @@ def _add_uq_arguments(parser: argparse.ArgumentParser) -> None:
         "--q-vars",
         nargs="+",
         default=None,
-        help="Optional subset of Q* flow columns to analyze (default: all Q* columns in file).",
+        help="Optional subset of Q* flow columns to analyze (a single Q* column is automatically normalized to Q).",
     )
     parser.add_argument(
         "--start-year",
@@ -68,6 +72,25 @@ def _add_uq_arguments(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=5,
         help="Cross-validation folds for Random Forest and GAM Spline (default: 5).",
+    )
+    parser.add_argument(
+        "--cv-strategy",
+        default="trajectory",
+        choices=ALL_CV_STRATEGIES,
+        help=(
+            "Cross-validation splitting strategy for Random Forest and GAM Spline "
+            "(default: trajectory = GroupKFold by full simulation trajectory SSP|CM|BC|HM; "
+            "options: trajectory, forcing, climate, year_block, kfold)."
+        ),
+    )
+    parser.add_argument(
+        "--include-year",
+        action="store_true",
+        help=(
+            "Include 'year' as a numeric predictor on multi-year scales (monthly/seasonal). "
+            "Disabled by default so RF/GAM evaluate the exact same factor space as Hierarchical ANOVA "
+            "without memorizing shared-year GCM weather realizations."
+        ),
     )
     parser.add_argument(
         "--max-units-per-scale",
@@ -142,8 +165,11 @@ def _add_plot_arguments(parser: argparse.ArgumentParser) -> None:
         "--station-name",
         nargs="+",
         default=None,
-        metavar="COL=LABEL",
-        help="Custom display name(s) for Q columns, e.g. --station-name 'Q11=Upper Pearl River'.",
+        metavar="LABEL",
+        help=(
+            "Custom display name(s) for flow plots, e.g. --station-name 'Upper Pearl River' "
+            "or 'Q=Upper Pearl River' (COL=LABEL such as 'Q11=Upper Pearl River' is also supported)."
+        ),
     )
     parser.add_argument(
         "--percentiles",
@@ -190,6 +216,8 @@ def _build_uq_config(args: argparse.Namespace) -> UQConfig:
         start_year=args.start_year,
         min_samples=args.min_samples,
         cv_folds=args.cv_folds,
+        cv_strategy=args.cv_strategy,
+        include_year_feature=args.include_year,
         max_units_per_scale=args.max_units_per_scale,
         n_jobs=args.n_jobs,
         rf_n_estimators=args.rf_n_estimators,

@@ -10,15 +10,15 @@ import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.linear_model import Ridge
 from sklearn.metrics import r2_score
-from sklearn.model_selection import KFold, cross_val_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import SplineTransformer, StandardScaler
 
 from hydro_uq.config import UQConfig
 from hydro_uq.uq.nonlinear_common import (
+    build_cv_splits,
     create_onehot,
+    decompose_oof_predictions,
     prepare_unit_xy,
-    safe_cv_folds,
 )
 
 
@@ -175,48 +175,63 @@ def evaluate_gam_spline_unit(
 
     Returns (metric_rows, importance_rows, interaction_rows).
     """
-    x, y, cat_cols, num_cols = prepare_unit_xy(df_unit, target_col, factors, config.min_samples)
+    x, y, cat_cols, num_cols = prepare_unit_xy(
+        df_unit,
+        target_col,
+        factors,
+        config.min_samples,
+        include_year=config.include_year_feature,
+    )
     if x is None or y is None:
         return [], [], []
 
-    n_splits = safe_cv_folds(len(x), config.cv_folds)
-    if n_splits == 0:
+    df_aligned = df_unit.loc[x.index]
+    cv_splits, effective_cv, n_groups = build_cv_splits(
+        df_aligned,
+        cat_cols=cat_cols,
+        cv_strategy=config.cv_strategy,
+        requested_folds=config.cv_folds,
+        random_state=config.random_state,
+    )
+    if not cv_splits:
         return [], [], []
 
-    cv = KFold(n_splits=n_splits, shuffle=True, random_state=config.random_state)
-    pipeline = build_gam_spline_pipeline(cat_cols, num_cols, config)
+    n_splits = len(cv_splits)
+    y_oof = np.full(len(y), np.nan, dtype=float)
+    cv_scores: List[float] = []
+    train_scores: List[float] = []
 
     try:
-        cv_scores = cross_val_score(pipeline, x, y, cv=cv, scoring="r2", n_jobs=n_jobs)
+        for train_idx, test_idx in cv_splits:
+            fold_pipe = build_gam_spline_pipeline(cat_cols, num_cols, config)
+            x_tr, y_tr = x.iloc[train_idx], y[train_idx]
+            x_te, y_te = x.iloc[test_idx], y[test_idx]
+            fold_pipe.fit(x_tr, y_tr)
+            pred_te = fold_pipe.predict(x_te)
+            y_oof[test_idx] = pred_te
+            cv_scores.append(float(r2_score(y_te, pred_te)))
+            train_scores.append(float(r2_score(y_tr, fold_pipe.predict(x_tr))))
     except Exception:
         return [], [], []
-
-    pipeline.fit(x, y)
-    train_r2 = float(r2_score(y, pipeline.predict(x)))
 
     metric_rows = [
         {
             "model": MODEL_KEY,
             "n_samples": len(x),
+            "n_groups": n_groups,
+            "cv_strategy": effective_cv,
             "cv_folds": n_splits,
             "cv_r2_mean": float(np.mean(cv_scores)),
             "cv_r2_std": float(np.std(cv_scores)),
-            "train_r2": train_r2,
+            "train_r2": float(np.mean(train_scores)),
         }
     ]
 
-    gam_imp, gam_inter = extract_permutation_decomposition(
-        pipeline,
-        x,
-        y,
-        factors,
-        repeats=config.gam_permutation_repeats,
-        random_state=config.random_state,
-    )
+    oof_main, oof_inter = decompose_oof_predictions(df_aligned, y_oof, cat_cols)
     importance_rows = [
         {"model": MODEL_KEY, "factor": factor, "importance": float(score)}
-        for factor, score in gam_imp.items()
+        for factor, score in oof_main.items()
     ]
-    interaction_rows = [{"model": MODEL_KEY, **item} for item in gam_inter]
+    interaction_rows = [{"model": MODEL_KEY, **item} for item in oof_inter]
 
     return metric_rows, importance_rows, interaction_rows

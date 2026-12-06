@@ -18,7 +18,7 @@ from hydro_uq.config import (
     CASE_ORDER,
     DEFAULT_PERIODS,
 )
-from hydro_uq.data import normalize_ensemble_columns
+from hydro_uq.data import normalize_ensemble_columns, resolve_station_label
 from hydro_uq.plotting.style import configure_theme
 
 
@@ -100,7 +100,7 @@ def plot_flow_duration_curves(
     for q_var in q_vars:
         if q_var not in df_norm.columns:
             continue
-        station_label = station_map.get(q_var, q_var)
+        station_label = resolve_station_label(q_var, station_map, df_norm.attrs.get("q_source_map"))
 
         fig, axes = plt.subplots(2, 2, figsize=(13, 10), sharex=True, sharey=True)
         axes_flat = list(axes.flatten())

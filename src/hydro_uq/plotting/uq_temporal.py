@@ -17,6 +17,7 @@ from hydro_uq.plotting.style import (
     configure_theme,
     load_csv_safe,
     normalize_model_key,
+    normalize_uq_q_column,
     resolve_first_existing,
 )
 
@@ -28,7 +29,7 @@ SCALE_OUTPUT_FILENAMES = {
     "seasonal_max": "comparison_Seasonal_max.png",
     "annual_mean": "comparison_Annual_mean.png",
     "annual_max": "comparison_Annual_max.png",
-    "doy": "comparison_Daily_mean.png",
+    "doy": "comparison_DOY_mean.png",
 }
 
 
@@ -41,9 +42,9 @@ def _load_nonlinear_frames(nonlinear_dir: Path) -> Dict[str, pd.DataFrame]:
         nonlinear_dir, ["nonlinear_interactions_by_unit.csv", "nonlinear_shap_interactions_by_unit.csv"]
     )
 
-    cv_df = load_csv_safe(cv_file)
-    imp_df = load_csv_safe(imp_file)
-    inter_df = load_csv_safe(inter_file)
+    cv_df = normalize_uq_q_column(load_csv_safe(cv_file))
+    imp_df = normalize_uq_q_column(load_csv_safe(imp_file))
+    inter_df = normalize_uq_q_column(load_csv_safe(inter_file))
     if cv_df.empty or imp_df.empty:
         return {}
 
@@ -82,7 +83,7 @@ def _load_nonlinear_frames(nonlinear_dir: Path) -> Dict[str, pd.DataFrame]:
                     inter_m.groupby(["scale", "temporal_unit", "Q", "effect"], as_index=False)[
                         "interaction_importance"
                     ]
-                    .mean()
+                    .sum()
                     .rename(columns={"interaction_importance": "frac_of_explained"})
                 )
 
@@ -221,7 +222,7 @@ def _plot_single_scale(
 
         ax.set_title(method_name, fontsize=15, fontweight="bold")
         if panel_idx in left_col_indices:
-            ax.set_ylabel("Fraction of Explained Uncertainty", fontsize=13)
+            ax.set_ylabel("Fraction of Explained Variance", fontsize=13)
         ax.set_xlabel(x_label, fontsize=13)
         ax.set_ylim(0, 1)
         ax.set_yticks(np.arange(0, 1.1, 0.2))
@@ -280,7 +281,7 @@ def plot_uq_temporal_comparisons(
 
     available_methods: List[Tuple[str, pd.DataFrame]] = []
 
-    hier_df = load_csv_safe(uq_path / "hierarchical_uncertainty_all_scales.csv")
+    hier_df = normalize_uq_q_column(load_csv_safe(uq_path / "hierarchical_uncertainty_all_scales.csv"))
     if not hier_df.empty:
         hier_df = hier_df[hier_df["effect"] != "Residual"].copy()
         available_methods.append(("Hierarchical", hier_df))

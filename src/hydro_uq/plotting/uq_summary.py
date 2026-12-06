@@ -18,6 +18,7 @@ from hydro_uq.plotting.style import (
     effect_display_label,
     load_csv_safe,
     normalize_model_key,
+    normalize_uq_q_column,
     resolve_first_existing,
 )
 
@@ -97,7 +98,7 @@ def plot_uq_summary(
     method_specs: List[Dict] = []
 
     hier_file = uq_path / "hierarchical_uncertainty_all_scales.csv"
-    df_hier = load_csv_safe(hier_file)
+    df_hier = normalize_uq_q_column(load_csv_safe(hier_file))
     if not df_hier.empty:
         method_specs.append(
             {
@@ -117,9 +118,9 @@ def plot_uq_summary(
         nl_path, ["nonlinear_interactions_by_unit.csv", "nonlinear_shap_interactions_by_unit.csv"]
     )
 
-    df_cv = load_csv_safe(cv_file)
-    df_imp = load_csv_safe(imp_file)
-    df_inter = load_csv_safe(inter_file)
+    df_cv = normalize_uq_q_column(load_csv_safe(cv_file))
+    df_imp = normalize_uq_q_column(load_csv_safe(imp_file))
+    df_inter = normalize_uq_q_column(load_csv_safe(inter_file))
 
     if not df_cv.empty and not df_imp.empty:
         df_cv = df_cv.copy()
@@ -147,13 +148,29 @@ def plot_uq_summary(
             df_inter["effect"] = df_inter["order"].map(
                 {2: "Combination (2-way)", 3: "Combination (3-way)", 4: "Combination (4-way)"}
             )
-            df_combo = (
-                df_inter.groupby(["scale", "Q", "model", "effect"], as_index=False)[
-                    "interaction_importance"
-                ]
-                .mean()
-                .rename(columns={"interaction_importance": "frac_of_total"})
-            )
+            # Sum individual interaction terms within each temporal unit first, then average across units
+            if "temporal_unit" in df_inter.columns:
+                df_combo_unit = (
+                    df_inter.groupby(["scale", "temporal_unit", "Q", "model", "effect"], as_index=False)[
+                        "interaction_importance"
+                    ]
+                    .sum()
+                )
+                df_combo = (
+                    df_combo_unit.groupby(["scale", "Q", "model", "effect"], as_index=False)[
+                        "interaction_importance"
+                    ]
+                    .mean()
+                    .rename(columns={"interaction_importance": "frac_of_total"})
+                )
+            else:
+                df_combo = (
+                    df_inter.groupby(["scale", "Q", "model", "effect"], as_index=False)[
+                        "interaction_importance"
+                    ]
+                    .sum()
+                    .rename(columns={"interaction_importance": "frac_of_total"})
+                )
 
         for model_key, (display_name, alpha, hatch) in NONLINEAR_METHOD_STYLES.items():
             cv_m = df_cv[df_cv["model"] == model_key][["scale", "Q", "frac_of_total"]].copy()
@@ -293,8 +310,8 @@ def plot_uq_summary(
 
         ax_bot.set_xlabel("Temporal Scale", fontsize=10)
         if idx == 0:
-            ax_top.set_ylabel("Total Explained Fraction / CV $R^2$", fontsize=10)
-            ax_bot.set_ylabel("Normalized Uncertainty Composition", fontsize=10)
+            ax_top.set_ylabel("Explained Variance / Grouped CV $R^2$", fontsize=10)
+            ax_bot.set_ylabel("Normalized Explained Variance Composition", fontsize=10)
         ax_bot.set_xticks(x_pos)
         ax_bot.set_xticklabels(scale_labels, fontsize=10)
         ax_bot.set_ylim(0, 1.05)

@@ -41,7 +41,14 @@ def run_full_pipeline(
 
     print("\n[Step 0] Loading combined ensemble dataset once...")
     df = load_ensemble_data(input_path, q_vars=uq_cfg.q_vars)
+    q_source_map = df.attrs.get("q_source_map", {})
+    q_desc = ", ".join(
+        f"{orig} -> {canon}" if orig != canon else canon
+        for canon, orig in q_source_map.items()
+    )
     print(f"  Loaded {len(df):,} rows | Date range: {df['date'].min().date()} to {df['date'].max().date()}")
+    if q_desc:
+        print(f"  Flow column(s): {q_desc}")
 
     uq_outputs: Dict[str, Path] = {}
     plot_outputs: Dict[str, List[Path]] = {}

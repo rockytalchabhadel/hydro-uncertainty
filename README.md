@@ -6,8 +6,8 @@ A clean, modular, end-to-end Python pipeline for **uncertainty quantification** 
 
 1. **Uncertainty Quantification (`hydro_uq.uq`)** — Loads the combined ensemble file once and shares consistent multi-scale aggregations (`monthly_mean`, `monthly_max`, `seasonal_mean`, `seasonal_max`, `annual_mean`, `annual_max`, `doy`) across three complementary methods:
    - **Hierarchical Variance Decomposition** (`uq/hierarchical.py`): Functional ANOVA / HDMR weighted variance decomposition computing main effects (`SSP`, `CM`, `BC`, `HM`), 2-way / 3-way / 4-way interactions, and unexplained residual variance.
-   - **Random Forest** (`uq/random_forest.py`): Cross-validated $R^2$ (`KFold`), grouped impurity-based factor importances, and optional TreeSHAP 2-way / 3-way / 4-way interaction decomposition (`--compute-shap`).
-   - **GAM Spline Ridge** (`uq/gam_spline.py`): Cubic B-spline basis (`SplineTransformer`) + `StandardScaler` + `Ridge` regression with cross-validated $R^2$ and model-agnostic grouped permutation decomposition for main effects and interaction residuals.
+   - **Random Forest** (`uq/random_forest.py`): Trajectory-grouped cross-validated $R^2$ (`--cv-strategy trajectory` by default, preventing the same simulation trajectory from spanning train and test folds), grouped impurity-based factor importances, and optional TreeSHAP 2-way / 3-way / 4-way interaction decomposition (`--compute-shap`).
+   - **GAM Spline Ridge** (`uq/gam_spline.py`): Regularized additive categorical + optional cubic B-spline (`--include-year`) Ridge regression with trajectory-grouped cross-validated $R^2$ and model-agnostic grouped permutation decomposition for main effects and interaction residuals.
 
 2. **Plotting (`hydro_uq.plotting`)**:
    - **Uncertainty Quantification Figures**:
@@ -70,9 +70,9 @@ Provide a combined daily hydrologic ensemble file in `.parquet` (recommended) or
 | `CM` | Yes* | Climate Model (GCM) | `ACCESS-CM2`, `GFDL-ESM4`, ... |
 | `BC` (or `scenario`) | Yes* | Bias-Correction / Downscaling method | `NEX-GDDP-CMIP6`, `LS_monthly`, `LS_pentad`, `QM` |
 | `HM` | Optional | Hydrologic Model / parameterization | `HM0`, `HM1`, `HM2` |
-| `Q*` (e.g., `Q1`, `Q8`, `Q11`) | Yes | One or more daily streamflow columns (m³/s) | `12.45` |
+| `Q*` (e.g., `Q`, `Q1`, `Q8`, `Q11`) | Yes | One or more daily streamflow columns (m³/s) | `12.45` |
 
-*\*At least one uncertainty factor column (`SSP`, `CM`, `BC`/`scenario`, `HM`) is required; all present columns are automatically detected.*
+*\*At least one uncertainty factor column (`SSP`, `CM`, `BC`/`scenario`, `HM`) is required; all present columns are automatically detected. Whenever a single subbasin flow column (such as `Q1`, `Q8`, `Q11`, etc.) is loaded from Parquet or CSV, it is automatically normalized to `Q` for all UQ tables and figure filenames.*
 
 ---
 
@@ -108,7 +108,7 @@ Once you have your combined parquet file (e.g. `mega_data.parquet`):
 hydro-uq run \
   --input path/to/mega_data.parquet \
   --output-dir results/Upper_Pearl \
-  --station-name "Q11=Upper Pearl River"
+  --station-name "Upper Pearl River"
 ```
 
 Or without installing the package:
@@ -117,7 +117,7 @@ Or without installing the package:
 python run_pipeline.py run \
   --input path/to/mega_data.parquet \
   --output-dir results/Upper_Pearl \
-  --station-name "Q11=Upper Pearl River"
+  --station-name "Upper Pearl River"
 ```
 
 Enable optional TreeSHAP interactions for Random Forest with `--compute-shap` (note: TreeSHAP is computationally intensive on large ensembles):
@@ -136,8 +136,11 @@ hydro-uq uq \
   --input path/to/mega_data.parquet \
   --output-dir results/Upper_Pearl/uq \
   --methods hierarchical random_forest gam_spline \
+  --cv-strategy trajectory \
   --scales monthly_mean monthly_max seasonal_mean seasonal_max annual_mean annual_max doy
 ```
+
+Available `--cv-strategy` options: `trajectory` (default, groups by full `(SSP, CM, BC, HM)` simulation run), `forcing` (`(SSP, CM, BC)`), `climate` (`(SSP, CM)`), `year_block` (contiguous multi-year blocks on monthly/seasonal scales, falling back to `trajectory` on annual/DOY), and `kfold` (legacy row-level random K-fold).
 
 ### 3. Run Plotting Only (from Existing UQ CSVs and/or Parquet)
 
@@ -147,7 +150,7 @@ hydro-uq plot \
   --uq-dir results/Upper_Pearl/uq \
   --output-dir results/Upper_Pearl/figures \
   --plots uq projections monthly distributions fdc \
-  --station-name "Q11=Upper Pearl River"
+  --station-name "Upper Pearl River"
 ```
 
 ### 4. Multi-Watershed Comparison Plots
@@ -182,22 +185,22 @@ results/Upper_Pearl/
     │   ├── comparison_Seasonal_max.png
     │   ├── comparison_Annual_mean.png
     │   ├── comparison_Annual_max.png
-    │   └── comparison_Daily_mean.png
+    │   └── comparison_DOY_mean.png
     └── projections/
-        ├── Q11_q99_ssp_comparison.png
-        ├── Q11_q99_bc_breakdown.png
-        ├── Q11_q95_ssp_comparison.png
-        ├── Q11_q95_bc_breakdown.png
-        ├── Q11_q50_ssp_comparison.png
-        ├── Q11_q50_bc_breakdown.png
-        ├── Q11_max_ssp_comparison.png
-        ├── Q11_max_bc_breakdown.png
-        ├── Monthly_median_Q11.png
-        ├── Monthly_p95_Q11.png
-        ├── Monthly_p99_Q11.png
-        ├── Monthly_max_Q11.png
+        ├── Q_q99_ssp_comparison.png
+        ├── Q_q99_bc_breakdown.png
+        ├── Q_q95_ssp_comparison.png
+        ├── Q_q95_bc_breakdown.png
+        ├── Q_q50_ssp_comparison.png
+        ├── Q_q50_bc_breakdown.png
+        ├── Q_max_ssp_comparison.png
+        ├── Q_max_bc_breakdown.png
+        ├── Monthly_median_Q.png
+        ├── Monthly_p95_Q.png
+        ├── Monthly_p99_Q.png
+        ├── Monthly_max_Q.png
         ├── Percentiles_CDF_comparison.png
-        └── Flow_duration_curve_Q11.png
+        └── Flow_duration_curve_Q.png
 ```
 
 ---

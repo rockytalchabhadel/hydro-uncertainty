@@ -8,7 +8,7 @@ from typing import Dict, List, Optional, Sequence
 import pandas as pd
 
 from hydro_uq.config import PlotConfig
-from hydro_uq.data import detect_q_columns, load_ensemble_data
+from hydro_uq.data import detect_q_columns, load_ensemble_data, normalize_q_columns
 from hydro_uq.plotting.distributions import plot_percentile_and_kde_distributions
 from hydro_uq.plotting.fdc import plot_flow_duration_curves
 from hydro_uq.plotting.monthly import plot_monthly_climatologies
@@ -71,6 +71,7 @@ def run_plotting_pipeline(
         if df is None:
             print("  Skipping hydrologic projection plots: no ensemble input dataset provided.")
         else:
+            df = normalize_q_columns(df, q_vars=q_vars)
             resolved_q = detect_q_columns(df, requested=q_vars)
             proj_fig_dir = out_root / "projections"
             proj_fig_dir.mkdir(parents=True, exist_ok=True)

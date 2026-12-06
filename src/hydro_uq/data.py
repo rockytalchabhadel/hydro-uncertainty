@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
-from hydro_uq.config import ALL_SCALES, DATE_COL, FACTOR_PRIORITY, SEASON_ORDER
+from hydro_uq.config import ALL_SCALES, CANONICAL_Q_COL, DATE_COL, FACTOR_PRIORITY, SEASON_ORDER
 
 
 MONTH_TO_SEASON: Dict[int, str] = {
@@ -31,6 +31,77 @@ def resolve_n_jobs(requested_n_jobs: Optional[int] = None, cpu_fraction: float =
     return max(1, min(total_cpus, int(math.floor(total_cpus * fraction))))
 
 
+def _select_source_q_columns(
+    available_cols: Sequence[str],
+    q_vars: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """Select Q* flow columns from a file's column list, supporting canonical 'Q'."""
+    all_q_cols = [c for c in available_cols if c.startswith("Q")]
+    if not q_vars:
+        return all_q_cols
+
+    requested = list(dict.fromkeys(q_vars))
+    selected = [c for c in all_q_cols if c in requested]
+    if not selected and requested == [CANONICAL_Q_COL] and len(all_q_cols) == 1:
+        return all_q_cols
+    return selected
+
+
+def normalize_q_columns(
+    df: pd.DataFrame,
+    q_vars: Optional[Sequence[str]] = None,
+) -> pd.DataFrame:
+    """Normalize a single Q* flow column (e.g. 'Q11', 'Q1', 'Q8') to canonical 'Q'.
+
+    Preserves the original column name in ``df.attrs['q_source_map']`` so station
+    display-name lookups and ``--q-vars`` references keep working seamlessly.
+    When multiple Q* columns are present and selected, their original names are
+    kept to avoid filename and column collisions.
+    """
+    selected = detect_q_columns(df, requested=q_vars)
+    existing_map: Dict[str, str] = dict(df.attrs.get("q_source_map", {}))
+
+    work = df
+    if q_vars is not None:
+        other_q = [c for c in work.columns if c.startswith("Q") and c not in selected]
+        if other_q:
+            work = work.drop(columns=other_q)
+
+    if len(selected) == 1:
+        col = selected[0]
+        orig_name = existing_map.get(col, col)
+        out = work.rename(columns={col: CANONICAL_Q_COL}) if col != CANONICAL_Q_COL else work
+        out.attrs = dict(df.attrs)
+        out.attrs["q_source_map"] = {CANONICAL_Q_COL: orig_name}
+        return out
+
+    out = work
+    out.attrs = dict(df.attrs)
+    out.attrs["q_source_map"] = {c: existing_map.get(c, c) for c in selected}
+    return out
+
+
+def resolve_station_label(
+    q_var: str,
+    station_names: Optional[Dict[str, str]] = None,
+    q_source_map: Optional[Dict[str, str]] = None,
+) -> str:
+    """Resolve a human-readable display label for a Q variable.
+
+    Checks ``station_names`` for ``q_var`` (e.g. ``'Q'``) first, then falls back to
+    the original source column name recorded in ``q_source_map`` (e.g. ``'Q11'``),
+    and finally returns ``q_var``.
+    """
+    if station_names:
+        if q_var in station_names:
+            return station_names[q_var]
+        if q_source_map:
+            orig = q_source_map.get(q_var)
+            if orig and orig in station_names:
+                return station_names[orig]
+    return q_var
+
+
 def load_ensemble_data(
     file_path: str | Path,
     q_vars: Optional[Sequence[str]] = None,
@@ -38,31 +109,27 @@ def load_ensemble_data(
     """Load combined hydrologic projection ensemble data from Parquet or CSV.
 
     Only reads required columns (date, uncertainty factors, and Q* variables)
-    to keep memory usage low on multi-million-row Parquet datasets.
+    to keep memory usage low on multi-million-row Parquet datasets. When a single
+    subbasin flow column (e.g. ``Q1``, ``Q8``, ``Q11``) is loaded, it is
+    automatically normalized to ``Q`` so downstream UQ tables and figure
+    filenames consistently use ``Q``.
     """
     path = Path(file_path)
     if not path.exists():
         raise FileNotFoundError(f"Input file not found: {path}")
 
-    requested_q = set(q_vars) if q_vars else None
     suffix = path.suffix.lower()
 
     if suffix == ".parquet":
         schema_names = pq.ParquetFile(path).schema.names
         base_cols = [c for c in [DATE_COL] + FACTOR_PRIORITY if c in schema_names]
-        q_cols = [
-            c for c in schema_names
-            if c.startswith("Q") and (requested_q is None or c in requested_q)
-        ]
+        q_cols = _select_source_q_columns(schema_names, q_vars=q_vars)
         keep_cols = base_cols + q_cols
         df = pd.read_parquet(path, columns=keep_cols)
     else:
         header_cols = list(pd.read_csv(path, nrows=0).columns)
         base_cols = [c for c in [DATE_COL] + FACTOR_PRIORITY if c in header_cols]
-        q_cols = [
-            c for c in header_cols
-            if c.startswith("Q") and (requested_q is None or c in requested_q)
-        ]
+        q_cols = _select_source_q_columns(header_cols, q_vars=q_vars)
         keep_cols = base_cols + q_cols
         df = pd.read_csv(path, usecols=keep_cols)
 
@@ -74,7 +141,7 @@ def load_ensemble_data(
     df["month"] = df[DATE_COL].dt.month.astype(np.int8)
     df["dayofyear"] = df[DATE_COL].dt.dayofyear.astype(np.int16)
     df["season"] = df["month"].map(MONTH_TO_SEASON)
-    return df
+    return normalize_q_columns(df)
 
 
 def detect_factor_columns(df: pd.DataFrame) -> List[str]:
@@ -90,18 +157,35 @@ def detect_factor_columns(df: pd.DataFrame) -> List[str]:
 
 
 def detect_q_columns(df: pd.DataFrame, requested: Optional[Sequence[str]] = None) -> List[str]:
-    """Detect flow (Q*) columns present in the dataset."""
+    """Detect flow (Q*) columns present in the dataset.
+
+    Supports both canonical ``'Q'`` and original source column names recorded in
+    ``df.attrs['q_source_map']`` (e.g. ``'Q11'`` after single-column normalization).
+    """
     available = sorted(c for c in df.columns if c.startswith("Q"))
+    if not available:
+        raise ValueError("No Q* flow columns found in input dataset.")
     if requested:
-        selected = [c for c in requested if c in df.columns]
+        source_map: Dict[str, str] = df.attrs.get("q_source_map", {})
+        reverse_map = {orig: canonical for canonical, orig in source_map.items()}
+        selected: List[str] = []
+        for req in requested:
+            if req in df.columns:
+                col = req
+            elif req in reverse_map and reverse_map[req] in df.columns:
+                col = reverse_map[req]
+            elif req == CANONICAL_Q_COL and len(available) == 1:
+                col = available[0]
+            else:
+                continue
+            if col not in selected:
+                selected.append(col)
         if not selected:
             raise ValueError(
                 f"None of the requested Q variables {list(requested)} exist in dataset. "
                 f"Available Q columns: {available}"
             )
         return selected
-    if not available:
-        raise ValueError("No Q* flow columns found in input dataset.")
     return available
 
 
@@ -117,6 +201,7 @@ def normalize_ssp_series(series: pd.Series) -> pd.Series:
 def normalize_ensemble_columns(df: pd.DataFrame) -> pd.DataFrame:
     """Return a copy with normalized SSP_norm, CM_norm, BC_norm, HM_norm helper columns."""
     out = df.copy()
+    out.attrs = dict(df.attrs)
     out["SSP_norm"] = normalize_ssp_series(out["SSP"]) if "SSP" in out.columns else "ssp245"
     out["CM_norm"] = out["CM"].astype(str) if "CM" in out.columns else "default_cm"
     if "BC" in out.columns:
