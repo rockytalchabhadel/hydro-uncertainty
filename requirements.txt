@@ -1,0 +1,13 @@
+numpy>=1.24
+pandas>=2.0
+pyarrow>=12.0
+scikit-learn>=1.3
+scipy>=1.10
+matplotlib>=3.7
+seaborn>=0.12
+tqdm>=4.65
+
+# Optional extras:
+# shap>=0.44        # Required only when --compute-shap is enabled for Random Forest
+# geopandas>=0.14   # Required only for study-area watershed maps
+# contextily>=1.5   # Optional OSM basemap tiles for study-area maps

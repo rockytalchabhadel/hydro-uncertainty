@@ -1,0 +1,217 @@
+# Hydrologic Projections: Uncertainty Quantification & Plotting (`hydro-uncertainty`)
+
+A clean, modular, end-to-end Python pipeline for **uncertainty quantification** and **publication-grade visualization** of multi-model hydrologic climate projections from a single combined ensemble Parquet (or CSV) file.
+
+## Features
+
+1. **Uncertainty Quantification (`hydro_uq.uq`)** — Loads the combined ensemble file once and shares consistent multi-scale aggregations (`monthly_mean`, `monthly_max`, `seasonal_mean`, `seasonal_max`, `annual_mean`, `annual_max`, `doy`) across three complementary methods:
+   - **Hierarchical Variance Decomposition** (`uq/hierarchical.py`): Functional ANOVA / HDMR weighted variance decomposition computing main effects (`SSP`, `CM`, `BC`, `HM`), 2-way / 3-way / 4-way interactions, and unexplained residual variance.
+   - **Random Forest** (`uq/random_forest.py`): Cross-validated $R^2$ (`KFold`), grouped impurity-based factor importances, and optional TreeSHAP 2-way / 3-way / 4-way interaction decomposition (`--compute-shap`).
+   - **GAM Spline Ridge** (`uq/gam_spline.py`): Cubic B-spline basis (`SplineTransformer`) + `StandardScaler` + `Ridge` regression with cross-validated $R^2$ and model-agnostic grouped permutation decomposition for main effects and interaction residuals.
+
+2. **Plotting (`hydro_uq.plotting`)**:
+   - **Uncertainty Quantification Figures**:
+     - Cross-scale summary comparison (`summary_comparison.png`): total explained variance / CV $R^2$ (top) and normalized factor + interaction composition (bottom) across Hierarchical, Random Forest, and GAM Spline.
+     - Temporal evolution comparisons (`comparison_*.png`): 2×2 panels comparing Hierarchical, Random Forest, and GAM Spline across monthly, seasonal, annual, and day-of-year scales (both mean and extreme/max).
+   - **Hydrologic Projection Diagnostics**:
+     - Annual percentile & extreme trajectories (`*_ssp_comparison.png`, `*_bc_breakdown.png`) with 5th–95th percentile uncertainty ribbons (Historical vs. SSP2-4.5 / SSP5-8.5, overall and by bias-correction method).
+     - Monthly climatology & % change from historical (`Monthly_*.png`) with ensemble IQR shading and error bars across Historical (1985–2014), Near-Future (2031–2060), and Far-Future (2061–2090).
+     - Percentile bar + annual metric KDE distributions (`Percentiles_CDF_comparison.png`), plus multi-watershed comparisons (`plot-multi-area`).
+     - Flow Duration Curves (`Flow_duration_curve_*.png`) by bias-correction method with CM/HM ensemble median and IQR spread.
+     - Optional geospatial study-area watershed & river map (`study_area_plot.png`).
+
+---
+
+## Repository Structure
+
+```text
+hydro-uncertainty/
+├── pyproject.toml              # Package metadata, dependencies, and `hydro-uq` CLI entry point
+├── requirements.txt            # Pip requirements file
+├── run_pipeline.py             # Zero-install convenience CLI runner
+├── README.md
+├── LICENSE
+├── src/
+│   └── hydro_uq/
+│       ├── config.py           # Shared constants, palettes, and UQ/Plot dataclasses
+│       ├── data.py             # Parquet/CSV column-projected loader & scale aggregation
+│       ├── pipeline.py         # Connected end-to-end pipeline orchestrator
+│       ├── cli.py              # `hydro-uq` CLI (`run`, `uq`, `plot`, `plot-multi-area`)
+│       ├── uq/
+│       │   ├── hierarchical.py # Hierarchical (HDMR/Sobol-style) variance decomposition
+│       │   ├── random_forest.py# Random Forest CV R^2, importance, optional TreeSHAP
+│       │   ├── gam_spline.py   # GAM Spline Ridge CV R^2 & grouped permutation decomposition
+│       │   ├── nonlinear_common.py
+│       │   └── runner.py       # Unified UQ orchestrator
+│       └── plotting/
+│           ├── style.py        # Shared Matplotlib/Seaborn theming & palettes
+│           ├── uq_summary.py   # Multi-scale UQ summary bar comparison
+│           ├── uq_temporal.py  # Temporal UQ evolution comparisons (2x2)
+│           ├── projections.py  # Annual SSP & BC trajectory ribbons
+│           ├── monthly.py      # Monthly climatology & % change bars
+│           ├── distributions.py# Percentile bars + annual metric KDEs (single & multi-basin)
+│           ├── fdc.py          # Flow Duration Curves by BC method
+│           ├── study_area.py   # Optional GeoPandas/OSM watershed map
+│           └── runner.py       # Unified plotting orchestrator
+└── tests/
+    └── test_pipeline.py        # End-to-end automated test suite
+```
+
+---
+
+## Input File Schema
+
+Provide a combined daily hydrologic ensemble file in `.parquet` (recommended) or `.csv` format containing:
+
+| Column | Required | Description | Example Values |
+| :--- | :---: | :--- | :--- |
+| `date` | Yes | Daily timestamp (`YYYY-MM-DD`) | `1985-01-01` .. `2100-12-31` |
+| `SSP` | Yes* | Shared Socioeconomic Pathway | `ssp245`, `ssp585` |
+| `CM` | Yes* | Climate Model (GCM) | `ACCESS-CM2`, `GFDL-ESM4`, ... |
+| `BC` (or `scenario`) | Yes* | Bias-Correction / Downscaling method | `NEX-GDDP-CMIP6`, `LS_monthly`, `LS_pentad`, `QM` |
+| `HM` | Optional | Hydrologic Model / parameterization | `HM0`, `HM1`, `HM2` |
+| `Q*` (e.g., `Q1`, `Q8`, `Q11`) | Yes | One or more daily streamflow columns (m³/s) | `12.45` |
+
+*\*At least one uncertainty factor column (`SSP`, `CM`, `BC`/`scenario`, `HM`) is required; all present columns are automatically detected.*
+
+---
+
+## Installation
+
+```bash
+# Clone the repository
+git clone https://github.com/rockytalchabhadel/hydro-uncertainty.git
+cd hydro-uncertainty
+
+# Create and activate a virtual environment
+python3 -m venv .venv
+source .venv/bin/activate
+
+# Install core package in editable mode
+pip install -e .
+
+# Optional extras:
+# pip install -e ".[shap]"  # TreeSHAP interaction extraction for Random Forest
+# pip install -e ".[geo]"   # Study-area watershed maps (geopandas + contextily)
+# pip install -e ".[all]"   # Everything including pytest
+```
+
+---
+
+## Quickstart
+
+### 1. Run the Full Connected Pipeline (UQ + All Plots)
+
+Once you have your combined parquet file (e.g. `mega_data.parquet`):
+
+```bash
+hydro-uq run \
+  --input path/to/mega_data.parquet \
+  --output-dir results/Upper_Pearl \
+  --station-name "Q11=Upper Pearl River"
+```
+
+Or without installing the package:
+
+```bash
+python run_pipeline.py run \
+  --input path/to/mega_data.parquet \
+  --output-dir results/Upper_Pearl \
+  --station-name "Q11=Upper Pearl River"
+```
+
+Enable optional TreeSHAP interactions for Random Forest with `--compute-shap` (note: TreeSHAP is computationally intensive on large ensembles):
+
+```bash
+hydro-uq run \
+  --input path/to/mega_data.parquet \
+  --output-dir results/Upper_Pearl \
+  --compute-shap --shap-sample-size 200
+```
+
+### 2. Run Uncertainty Quantification Only
+
+```bash
+hydro-uq uq \
+  --input path/to/mega_data.parquet \
+  --output-dir results/Upper_Pearl/uq \
+  --methods hierarchical random_forest gam_spline \
+  --scales monthly_mean monthly_max seasonal_mean seasonal_max annual_mean annual_max doy
+```
+
+### 3. Run Plotting Only (from Existing UQ CSVs and/or Parquet)
+
+```bash
+hydro-uq plot \
+  --input path/to/mega_data.parquet \
+  --uq-dir results/Upper_Pearl/uq \
+  --output-dir results/Upper_Pearl/figures \
+  --plots uq projections monthly distributions fdc \
+  --station-name "Q11=Upper Pearl River"
+```
+
+### 4. Multi-Watershed Comparison Plots
+
+```bash
+hydro-uq plot-multi-area \
+  --areas \
+    "Navasota=path/to/Navasota/mega_data.parquet" \
+    "Upper Pearl=path/to/Upper_Pearl/mega_data.parquet" \
+    "Double Bridges=path/to/Double_Bridges/mega_data.parquet" \
+  --output-dir results/multi_area
+```
+
+---
+
+## Output Directory Layout
+
+```text
+results/Upper_Pearl/
+├── uq/
+│   ├── hierarchical_uncertainty_all_scales.csv
+│   ├── nonlinear_model_cv_by_unit.csv
+│   ├── nonlinear_model_cv_summary.csv
+│   ├── nonlinear_importance_by_unit.csv
+│   └── nonlinear_interactions_by_unit.csv
+└── figures/
+    ├── uq/
+    │   ├── summary_comparison.png
+    │   ├── comparison_Monthly_mean.png
+    │   ├── comparison_Monthly_max.png
+    │   ├── comparison_Seasonal_mean.png
+    │   ├── comparison_Seasonal_max.png
+    │   ├── comparison_Annual_mean.png
+    │   ├── comparison_Annual_max.png
+    │   └── comparison_Daily_mean.png
+    └── projections/
+        ├── Q11_q99_ssp_comparison.png
+        ├── Q11_q99_bc_breakdown.png
+        ├── Q11_q95_ssp_comparison.png
+        ├── Q11_q95_bc_breakdown.png
+        ├── Q11_q50_ssp_comparison.png
+        ├── Q11_q50_bc_breakdown.png
+        ├── Q11_max_ssp_comparison.png
+        ├── Q11_max_bc_breakdown.png
+        ├── Monthly_median_Q11.png
+        ├── Monthly_p95_Q11.png
+        ├── Monthly_p99_Q11.png
+        ├── Monthly_max_Q11.png
+        ├── Percentiles_CDF_comparison.png
+        └── Flow_duration_curve_Q11.png
+```
+
+---
+
+## Running Tests
+
+```bash
+pytest -v
+# or without pytest:
+python -m unittest discover -s tests -v
+```
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE).
