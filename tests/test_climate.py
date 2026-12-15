@@ -33,8 +33,10 @@ from hydro_uq.climate.cmip6_download import (
     format_pcp_value,
     format_tmax,
     format_tmin,
+    get_features_with_retry,
     iter_year_dates,
     load_metadata_from_pcp,
+    load_metadata_from_template,
     read_header,
 )
 
@@ -179,16 +181,29 @@ class _FakeEEImageCollection:
         return _FakeEEImageCollection(self.name, self.filters, list(bands), self.date_range)
 
     def map(self, fn):
-        start_year = int(self.date_range[0][:4])
-        # Produce synthetic daily images for Jan 1-3 of the requested year
+        start_str, end_str = self.date_range
+        start_year = int(start_str[:4])
+        start_month = int(start_str[5:7])
+        # Verify half-open monthly interval ends at YYYY+1-01-01 for December
+        if start_month == 12:
+            assert end_str == f"{start_year + 1}-01-01", f"Expected Dec end {start_year + 1}-01-01, got {end_str}"
+        else:
+            assert end_str == f"{start_year}-{start_month + 1:02d}-01", f"Unexpected month end: {end_str}"
+
         scenario = self.filters.get("scenario", "historical")
         scenario_offset = 0.0 if scenario == "historical" else 2.0
         mapped = []
-        for day in (1, 2, 3):
-            date_str = f"{start_year:04d}-01-{day:02d}"
+        if start_month == 1:
+            days = (1, 2, 3)
+        elif start_month == 12:
+            days = (31,)
+        else:
+            days = ()
+        for day in days:
+            date_str = f"{start_year:04d}-{start_month:02d}-{day:02d}"
             all_vals = {
-                "pr": (5.0 + day) / 86400.0,  # 6, 7, 8 mm/day
-                "tasmax": 273.15 + 15.0 + scenario_offset + day,
+                "pr": (5.0 + (day if day <= 3 else 4)) / 86400.0,
+                "tasmax": 273.15 + 15.0 + scenario_offset + (day if day <= 3 else 1),
                 "tasmin": 273.15 - 2.5 + scenario_offset,
             }
             selected = {b: all_vals[b] for b in self.bands}
@@ -280,6 +295,9 @@ class TestCMIP6Download(unittest.TestCase):
             self.assertEqual(len(pcp_df), 730)  # 2014 (365) + 2015 (365)
             # 2014-01-01 site 1: (5 + 1) mm/day = 6.0
             self.assertAlmostEqual(pcp_df.iloc[0]["pcp_1"], 6.0, places=1)
+            # 2014-12-31 site 1: verify Dec 31 is captured (end = 2015-01-01) -> (5 + 4) = 9.0 mm/day
+            dec31_pcp = pcp_df[(pcp_df["Year"] == 2014) & (pcp_df["Jday"] == 365)].iloc[0]
+            self.assertAlmostEqual(dec31_pcp["pcp_1"], 9.0, places=1)
 
             tmp_df, tmp_hdr, _ = parse_tmp_file(tmp_out, num_sites=2)
             self.assertIn("ACCESS-CM2_ssp245_tmp1.tmp", tmp_hdr[0])
@@ -287,10 +305,58 @@ class TestCMIP6Download(unittest.TestCase):
             # 2014-01-01 site 1: tmax=16.0, tmin=-2.5
             self.assertAlmostEqual(tmp_df.iloc[0]["tmax_1"], 16.0, places=1)
             self.assertAlmostEqual(tmp_df.iloc[0]["tmin_1"], -2.5, places=1)
+            # 2014-12-31 site 1: verify Dec 31 temperature is captured
+            dec31_tmp = tmp_df[(tmp_df["Year"] == 2014) & (tmp_df["Jday"] == 365)].iloc[0]
+            self.assertAlmostEqual(dec31_tmp["tmax_1"], 16.0, places=1)
+            self.assertAlmostEqual(dec31_tmp["tmin_1"], -2.5, places=1)
             # 2015-01-01 (future scenario +2.0 C): tmax=18.0, tmin=-0.5
             row_2015 = tmp_df[(tmp_df["Year"] == 2015) & (tmp_df["Jday"] == 1)].iloc[0]
             self.assertAlmostEqual(row_2015["tmax_1"], 18.0, places=1)
             self.assertAlmostEqual(row_2015["tmin_1"], -0.5, places=1)
+
+    def test_packed_header_and_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # Packed Elev values (no spaces between 3-digit elevations) + 1-station header
+            packed_pcp = tmp_path / "packed.pcp"
+            packed_pcp.write_text(
+                "Station pcp1.pcp\n"
+                "Lati   30.50 30.75 31.00\n"
+                "Long  -96.20-96.45-96.70\n"
+                "Elev   010001100120\n",
+                encoding="ascii",
+            )
+            meta = load_metadata_from_template(packed_pcp)
+            self.assertEqual(list(meta["site"]), [1, 2, 3])
+            self.assertEqual(list(meta["longitude"]), [-96.2, -96.45, -96.7])
+            self.assertEqual(list(meta["elevation"]), [100.0, 110.0, 120.0])
+
+            one_site = tmp_path / "one.pcp"
+            one_site.write_text(
+                "Station pcp1.pcp\n"
+                "Lati   30.50\n"
+                "Long  -96.20\n"
+                "Elev   100\n",
+                encoding="ascii",
+            )
+            meta1 = load_metadata_from_template(one_site)
+            self.assertEqual(len(meta1), 1)
+            self.assertAlmostEqual(meta1.iloc[0]["latitude"], 30.5)
+
+        class _FlakyFC:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def getInfo(self):
+                self.calls += 1
+                if self.calls < 3:
+                    raise RuntimeError("Too many concurrent aggregations (429)")
+                return {"features": [{"properties": {"date": "2014-12-31", "site": 1, "pr": 0.0}}]}
+
+        flaky = _FlakyFC()
+        feats = get_features_with_retry(flaky, retry_attempts=4, retry_base_delay_s=0.0)
+        self.assertEqual(flaky.calls, 3)
+        self.assertEqual(len(feats), 1)
 
 
 class TestUnifiedBiasCorrection(unittest.TestCase):

@@ -3,6 +3,9 @@
 - Precipitation (``pr``) -> ``pcp1.pcp`` fixed-width format (kg m-2 s-1 -> mm/day via * 86400)
 - Temperature (``tasmax``, ``tasmin``) -> ``tmp1.tmp`` fixed-width format (K -> degC via - 273.15)
 - Historical (default 1981-2014) + scenario (default 2015-2100) combined in one file per model-scenario pair
+- Queries Earth Engine month by month with half-open date windows ending at
+  ``ee.Date(f"{year + 1}-01-01")`` for December so Dec 31 is always included and each
+  ``getInfo()`` call stays well below GEE's 5000-element limit.
 """
 
 from __future__ import annotations
@@ -13,6 +16,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import os
 from pathlib import Path
+import threading
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
@@ -58,7 +63,11 @@ DEFAULT_HIST_END = 2014
 DEFAULT_FUT_START = 2015
 DEFAULT_FUT_END = 2100
 DEFAULT_SCALE_M = 25000
-DEFAULT_CPU_UTILIZATION = 0.8
+DEFAULT_CPU_UTILIZATION = 0.4
+DEFAULT_MAX_WORKERS_CAP = 4
+DEFAULT_MAX_EE_AGGREGATIONS = 2
+DEFAULT_EE_RETRY_ATTEMPTS = 6
+DEFAULT_EE_RETRY_BASE_DELAY_S = 2.0
 
 
 @dataclass
@@ -77,6 +86,10 @@ class CMIP6DownloadConfig:
     scale_m: int = DEFAULT_SCALE_M
     cpu_utilization: float = DEFAULT_CPU_UTILIZATION
     max_workers: Optional[int] = None
+    max_workers_cap: int = DEFAULT_MAX_WORKERS_CAP
+    max_ee_aggregations: int = DEFAULT_MAX_EE_AGGREGATIONS
+    ee_retry_attempts: int = DEFAULT_EE_RETRY_ATTEMPTS
+    ee_retry_base_delay_s: float = DEFAULT_EE_RETRY_BASE_DELAY_S
     ee_project: Optional[str] = None
     skip_existing: bool = False
 
@@ -114,31 +127,108 @@ def authenticate_ee(project: Optional[str] = None) -> Any:
     return ee
 
 
-def load_metadata_from_pcp(template_path: Path) -> pd.DataFrame:
-    """Build site metadata DataFrame from ``pcp1.pcp`` header lines (Lati/Long/Elev)."""
+def load_metadata_from_template(template_path: Path) -> pd.DataFrame:
+    """Build site metadata DataFrame from SWAT-style header lines (Lati/Long/Elev).
+
+    Supports both whitespace-separated and fixed-width packed header lines.
+    """
     with template_path.open("r", encoding="ascii", errors="ignore") as handle:
         _header = handle.readline()
         lati_line = handle.readline().strip()
         long_line = handle.readline().strip()
         elev_line = handle.readline().strip()
 
-    def parse_values(line: str, label: str) -> List[float]:
+    def line_payload(line: str, label: str) -> str:
         parts = line.split()
         if not parts or not parts[0].lower().startswith(label.lower()):
             raise ValueError(f"Expected '{label}' line in {template_path.name}, got: {line!r}")
-        values = [float(v) for v in parts[1:]]
-        if not values:
+        return line[len(parts[0]) :].strip()
+
+    def parse_spaced_values(line: str, label: str) -> List[float]:
+        payload = line_payload(line, label)
+        if not payload:
+            return []
+        try:
+            return [float(value) for value in payload.split()]
+        except ValueError:
+            return []
+
+    def parse_packed_values(line: str, label: str, expected_count: int) -> List[float]:
+        payload = line_payload(line, label).replace(" ", "")
+        if not payload:
             raise ValueError(f"No values found in '{label}' line of {template_path.name}")
+        if expected_count <= 0 or len(payload) % expected_count != 0:
+            raise ValueError(
+                f"Packed '{label}' line length ({len(payload)}) is not divisible by station count "
+                f"({expected_count}) in {template_path.name}"
+            )
+
+        width = len(payload) // expected_count
+        values = [float(payload[index : index + width]) for index in range(0, len(payload), width)]
+        if len(values) != expected_count:
+            raise ValueError(
+                f"Parsed {len(values)} values from packed '{label}' line, expected {expected_count} "
+                f"in {template_path.name}"
+            )
         return values
 
-    latitudes = parse_values(lati_line, "Lati")
-    longitudes = parse_values(long_line, "Long")
-    elevations = parse_values(elev_line, "Elev")
+    def infer_station_count(lines: List[Tuple[str, str]]) -> int:
+        spaced_counts = []
+        single_spaced = 0
+        for line, label in lines:
+            spaced_values = parse_spaced_values(line, label)
+            if len(spaced_values) > 1:
+                spaced_counts.append(len(spaced_values))
+            elif len(spaced_values) == 1:
+                single_spaced += 1
 
-    n_sites = len(latitudes)
-    if len(longitudes) != n_sites or len(elevations) != n_sites:
+        if spaced_counts:
+            return max(spaced_counts)
+        if single_spaced == len(lines):
+            return 1
+
+        for line, label in lines:
+            payload = line_payload(line, label).replace(" ", "")
+            for count in range(2, min(500, len(payload)) + 1):
+                if len(payload) % count != 0:
+                    continue
+                width = len(payload) // count
+                try:
+                    values = [
+                        float(payload[index : index + width])
+                        for index in range(0, len(payload), width)
+                    ]
+                except ValueError:
+                    continue
+                if len(values) == count:
+                    return count
+
+        raise ValueError(f"Could not infer station count from header lines in {template_path.name}")
+
+    def parse_values(line: str, label: str, expected_count: Optional[int] = None) -> List[float]:
+        spaced_values = parse_spaced_values(line, label)
+        if spaced_values and (expected_count is None or len(spaced_values) == expected_count):
+            return spaced_values
+        if expected_count is None:
+            raise ValueError(
+                f"Unable to infer packed-field width for '{label}' line in {template_path.name}"
+            )
+        return parse_packed_values(line, label, expected_count)
+
+    n_sites = infer_station_count(
+        [
+            (lati_line, "Lati"),
+            (long_line, "Long"),
+            (elev_line, "Elev"),
+        ]
+    )
+    latitudes = parse_values(lati_line, "Lati", expected_count=n_sites)
+    longitudes = parse_values(long_line, "Long", expected_count=n_sites)
+    elevations = parse_values(elev_line, "Elev", expected_count=n_sites)
+
+    if len(latitudes) != n_sites or len(longitudes) != n_sites or len(elevations) != n_sites:
         raise ValueError(
-            "Mismatch in station count parsed from pcp1.pcp header: "
+            "Mismatch in station count parsed from header lines: "
             f"Lati={len(latitudes)}, Long={len(longitudes)}, Elev={len(elevations)}"
         )
 
@@ -150,6 +240,11 @@ def load_metadata_from_pcp(template_path: Path) -> pd.DataFrame:
             "elevation": elevations,
         }
     )
+
+
+def load_metadata_from_pcp(template_path: Path) -> pd.DataFrame:
+    """Backwards-compatible alias for :func:`load_metadata_from_template`."""
+    return load_metadata_from_template(template_path)
 
 
 def read_header(template_path: Path, output_name: str) -> List[str]:
@@ -193,6 +288,48 @@ def build_points_fc(metadata_df: pd.DataFrame, ee_mod: Optional[Any] = None) -> 
     return ee.FeatureCollection(features)
 
 
+def get_features_with_retry(
+    samples_fc: Any,
+    semaphore: Optional[threading.Semaphore] = None,
+    retry_attempts: int = DEFAULT_EE_RETRY_ATTEMPTS,
+    retry_base_delay_s: float = DEFAULT_EE_RETRY_BASE_DELAY_S,
+) -> List[Dict[str, Any]]:
+    """Fetch sampled features with concurrency throttling and exponential-backoff retry."""
+    last_error: Optional[Exception] = None
+    attempts = max(1, int(retry_attempts))
+    for attempt in range(1, attempts + 1):
+        try:
+            if semaphore is not None:
+                with semaphore:
+                    result = samples_fc.getInfo()
+            else:
+                result = samples_fc.getInfo()
+            if result and "features" in result:
+                return result["features"]
+            return []
+        except Exception as exc:  # noqa: BLE001
+            message = str(exc).lower()
+            is_retryable = (
+                "too many concurrent aggregations" in message
+                or "rate limit" in message
+                or "quota" in message
+                or "429" in message
+            )
+            if not is_retryable or attempt == attempts:
+                raise
+            last_error = exc
+            delay = retry_base_delay_s * (2 ** (attempt - 1))
+            print(
+                f"      EE throttled (attempt {attempt}/{attempts}); retrying in {delay:.1f}s..."
+            )
+            if delay > 0:
+                time.sleep(delay)
+
+    if last_error is not None:
+        raise last_error
+    return []
+
+
 def sample_year(
     collection: Any,
     points_fc: Any,
@@ -200,25 +337,48 @@ def sample_year(
     bands: List[str],
     scale_m: int = DEFAULT_SCALE_M,
     ee_mod: Optional[Any] = None,
+    semaphore: Optional[threading.Semaphore] = None,
+    retry_attempts: int = DEFAULT_EE_RETRY_ATTEMPTS,
+    retry_base_delay_s: float = DEFAULT_EE_RETRY_BASE_DELAY_S,
 ) -> List[Dict[str, Any]]:
-    """Sample a single year for ``bands`` at all station points in ``points_fc``."""
+    """Sample a single year for ``bands`` at all station points, queried month by month.
+
+    Uses half-open ``[start, end)`` windows ending at ``ee.Date(f"{year + 1}-01-01")``
+    for December so December 31 is always included, while keeping each ``getInfo()``
+    request well below Earth Engine's 5000-element limit for multi-station basins.
+    """
     ee = ee_mod or _import_ee()
-    start = ee.Date(f"{year}-01-01")
-    end = ee.Date(f"{year + 1}-01-01")
-    year_col = collection.filterDate(start, end).select(bands)
+    all_features: List[Dict[str, Any]] = []
 
-    def sample_image(img: Any) -> Any:
-        date_str = ee.Date(img.get("system:time_start")).format("YYYY-MM-dd")
-        samples = img.sampleRegions(
-            collection=points_fc,
-            properties=["site"],
-            scale=scale_m,
-            geometries=False,
+    for month in range(1, 13):
+        start = ee.Date(f"{year}-{month:02d}-01")
+        if month == 12:
+            end = ee.Date(f"{year + 1}-01-01")
+        else:
+            end = ee.Date(f"{year}-{month + 1:02d}-01")
+        month_col = collection.filterDate(start, end).select(bands)
+
+        def sample_image(img: Any) -> Any:
+            date_str = ee.Date(img.get("system:time_start")).format("YYYY-MM-dd")
+            samples = img.sampleRegions(
+                collection=points_fc,
+                properties=["site"],
+                scale=scale_m,
+                geometries=False,
+            )
+            return samples.map(lambda f: f.set("date", date_str))
+
+        samples_fc = month_col.map(sample_image).flatten()
+        all_features.extend(
+            get_features_with_retry(
+                samples_fc,
+                semaphore=semaphore,
+                retry_attempts=retry_attempts,
+                retry_base_delay_s=retry_base_delay_s,
+            )
         )
-        return samples.map(lambda f: f.set("date", date_str))
 
-    samples_fc = year_col.map(sample_image).flatten()
-    return samples_fc.getInfo()["features"]
+    return all_features
 
 
 def build_year_maps(
@@ -276,6 +436,9 @@ def write_pcp_file(
     end_year: int = DEFAULT_FUT_END,
     scale_m: int = DEFAULT_SCALE_M,
     ee_mod: Optional[Any] = None,
+    semaphore: Optional[threading.Semaphore] = None,
+    retry_attempts: int = DEFAULT_EE_RETRY_ATTEMPTS,
+    retry_base_delay_s: float = DEFAULT_EE_RETRY_BASE_DELAY_S,
 ) -> None:
     """Write a SWAT ``.pcp`` file for a model-scenario pair."""
     header_lines = read_header(template_path, output_path.name)
@@ -293,6 +456,9 @@ def write_pcp_file(
                 ["pr"],
                 scale_m=scale_m,
                 ee_mod=ee_mod,
+                semaphore=semaphore,
+                retry_attempts=retry_attempts,
+                retry_base_delay_s=retry_base_delay_s,
             )
             year_map = build_year_maps(features, ["pr"])
 
@@ -320,6 +486,9 @@ def write_tmp_file(
     end_year: int = DEFAULT_FUT_END,
     scale_m: int = DEFAULT_SCALE_M,
     ee_mod: Optional[Any] = None,
+    semaphore: Optional[threading.Semaphore] = None,
+    retry_attempts: int = DEFAULT_EE_RETRY_ATTEMPTS,
+    retry_base_delay_s: float = DEFAULT_EE_RETRY_BASE_DELAY_S,
 ) -> None:
     """Write a SWAT ``.tmp`` file for a model-scenario pair."""
     header_lines = read_header(template_path, output_path.name)
@@ -337,6 +506,9 @@ def write_tmp_file(
                 ["tasmax", "tasmin"],
                 scale_m=scale_m,
                 ee_mod=ee_mod,
+                semaphore=semaphore,
+                retry_attempts=retry_attempts,
+                retry_base_delay_s=retry_base_delay_s,
             )
             year_map = build_year_maps(features, ["tasmax", "tasmin"])
 
@@ -373,6 +545,9 @@ def process_model_scenario(
     ee_project: Optional[str] = None,
     skip_existing: bool = False,
     ee_mod: Optional[Any] = None,
+    semaphore: Optional[threading.Semaphore] = None,
+    retry_attempts: int = DEFAULT_EE_RETRY_ATTEMPTS,
+    retry_base_delay_s: float = DEFAULT_EE_RETRY_BASE_DELAY_S,
 ) -> Tuple[str, str, bool, Optional[str]]:
     """Build both ``.pcp`` and ``.tmp`` outputs for one model-scenario pair."""
     try:
@@ -417,6 +592,9 @@ def process_model_scenario(
                 end_year=fut_end,
                 scale_m=scale_m,
                 ee_mod=ee,
+                semaphore=semaphore,
+                retry_attempts=retry_attempts,
+                retry_base_delay_s=retry_base_delay_s,
             )
 
         if not (skip_existing and tmp_path.exists()):
@@ -431,6 +609,9 @@ def process_model_scenario(
                 end_year=fut_end,
                 scale_m=scale_m,
                 ee_mod=ee,
+                semaphore=semaphore,
+                retry_attempts=retry_attempts,
+                retry_base_delay_s=retry_base_delay_s,
             )
 
         print(f"  Completed {model} {scenario}\n")
@@ -460,9 +641,13 @@ def download_cmip6_swat(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     ee = ee_mod or authenticate_ee(project=cfg.ee_project)
-    metadata_df = load_metadata_from_pcp(template_pcp)
+    try:
+        metadata_df = load_metadata_from_template(template_pcp)
+    except ValueError:
+        metadata_df = load_metadata_from_template(template_tmp)
     site_ids = [int(site) for site in metadata_df["site"].values]
     points_fc = build_points_fc(metadata_df, ee_mod=ee)
+    ee_semaphore = threading.Semaphore(max(1, int(cfg.max_ee_aggregations)))
 
     failed_models: set[str] = set()
     failed_jobs: List[Tuple[str, str, str]] = []
@@ -472,7 +657,7 @@ def download_cmip6_swat(
     if cfg.max_workers is not None:
         max_workers = max(1, int(cfg.max_workers))
     else:
-        max_workers = max(1, int(cpu_count * cfg.cpu_utilization))
+        max_workers = max(1, min(cfg.max_workers_cap, int(cpu_count * cfg.cpu_utilization)))
     print(f"Running with up to {max_workers} workers (CPU cores: {cpu_count}).")
 
     jobs = [(model, scenario) for model in cfg.models for scenario in cfg.scenarios]
@@ -495,6 +680,9 @@ def download_cmip6_swat(
                 ee_project=cfg.ee_project,
                 skip_existing=cfg.skip_existing,
                 ee_mod=ee,
+                semaphore=ee_semaphore,
+                retry_attempts=cfg.ee_retry_attempts,
+                retry_base_delay_s=cfg.ee_retry_base_delay_s,
             )
             for model, scenario in jobs
         ]
@@ -588,7 +776,25 @@ def add_download_arguments(parser: argparse.ArgumentParser) -> None:
         "--max-workers",
         type=int,
         default=None,
-        help="Maximum concurrent download threads (default: 80%% of CPU cores).",
+        help=f"Maximum concurrent download threads (default: min({DEFAULT_MAX_WORKERS_CAP}, 40%% of CPU cores)).",
+    )
+    parser.add_argument(
+        "--max-ee-aggregations",
+        type=int,
+        default=DEFAULT_MAX_EE_AGGREGATIONS,
+        help=f"Maximum concurrent Earth Engine getInfo() requests (default: {DEFAULT_MAX_EE_AGGREGATIONS}).",
+    )
+    parser.add_argument(
+        "--retry-attempts",
+        type=int,
+        default=DEFAULT_EE_RETRY_ATTEMPTS,
+        help=f"Max retry attempts for transient EE rate-limit errors (default: {DEFAULT_EE_RETRY_ATTEMPTS}).",
+    )
+    parser.add_argument(
+        "--retry-delay",
+        type=float,
+        default=DEFAULT_EE_RETRY_BASE_DELAY_S,
+        help=f"Base exponential-backoff delay in seconds for EE retries (default: {DEFAULT_EE_RETRY_BASE_DELAY_S}).",
     )
     parser.add_argument(
         "--ee-project",
@@ -616,6 +822,9 @@ def build_download_config_from_args(args: argparse.Namespace) -> CMIP6DownloadCo
         fut_end=args.fut_end,
         scale_m=args.scale_m,
         max_workers=args.max_workers,
+        max_ee_aggregations=args.max_ee_aggregations,
+        ee_retry_attempts=args.retry_attempts,
+        ee_retry_base_delay_s=args.retry_delay,
         ee_project=args.ee_project,
         skip_existing=args.skip_existing,
     )
