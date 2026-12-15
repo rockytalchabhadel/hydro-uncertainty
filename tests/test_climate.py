@@ -17,6 +17,8 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from hydro_uq.cli import build_parser, main as cli_main
+from hydro_uq.data import detect_factor_columns, detect_q_columns, load_ensemble_data
+from hydro_uq.swat_binder import SWATBinderConfig, bind_swat_outputs, parse_rch_file
 from hydro_uq.climate.bias_correction import (
     BiasCorrectionConfig,
     load_config_file,
@@ -497,6 +499,94 @@ class TestUnifiedBiasCorrection(unittest.TestCase):
             self.assertEqual(args.command, "download-cmip6")
             self.assertEqual(args.models, ["ACCESS-CM2"])
             self.assertTrue(args.skip_existing)
+
+
+class TestSWATOutputBinder(unittest.TestCase):
+    @staticmethod
+    def _write_mock_rch(path: Path, days: int, reach_flows: dict[int, list[float]]) -> None:
+        """Write a minimal SWAT .rch file with FLOW_OUTcms at token index 8."""
+        lines = [
+            "SWAT Rev. 681",
+            "   RCH      GIS   MON     AREAkm2  FLOW_INcms  SED_INtons  ORG_N  NO3  FLOW_OUTcms",
+        ]
+        for day_idx in range(days):
+            for rch_id, flows in reach_flows.items():
+                q_out = flows[day_idx]
+                # Tokens: [0]=REACH, [1]=rch, [2]=gis, [3]=mon, [4]=area, [5..7]=other, [8]=FLOW_OUTcms
+                lines.append(
+                    f"REACH    {rch_id:2d}      0     {day_idx + 1:3d}   100.0   1.0   2.0   3.0   {q_out:.3f}   0.0"
+                )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(lines) + "\n", encoding="ascii")
+
+    def test_bind_swat_outputs_and_load_into_uq(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # Place one file under output/<BC>/ and another directly under <BC>/
+            f1 = tmp_path / "output" / "GDDP_CMIP6_PCP_TMP" / "HM0_ACCESS-CM2_ssp245.rch"
+            f2 = tmp_path / "GDDP_CMIP6_PCP_TMP_corrected_QM" / "HM1_GFDL-ESM4_ssp585.rch"
+            f3 = tmp_path / "GDDP_CMIP6_PCP_TMP_corrected" / "CanESM5_ssp245.rch"
+
+            self._write_mock_rch(f1, 3, {1: [1.0, 2.0, 3.0], 8: [10.5, 11.5, 12.5]})
+            self._write_mock_rch(f2, 3, {1: [4.0, 5.0, 6.0], 8: [20.0, 21.0, 22.0]})
+            self._write_mock_rch(f3, 3, {1: [7.0, 8.0, 9.0], 8: [30.0, 31.0, 32.0]})
+
+            out_dir = tmp_path / "swat_binded_results"
+            cli_main(
+                [
+                    "bind-swat",
+                    "--reaches",
+                    "8",
+                    "--input-dir",
+                    str(tmp_path),
+                    "--output-dir",
+                    str(out_dir),
+                    "--start-date",
+                    "1985-01-01",
+                    "--csv-chunk-size",
+                    "4",
+                    "--max-workers",
+                    "2",
+                ]
+            )
+
+            pq_path = out_dir / "mega_data.parquet"
+            csv_path = out_dir / "mega_data.csv"
+            self.assertTrue(pq_path.exists())
+            self.assertTrue(csv_path.exists())
+
+            df_pq = pd.read_parquet(pq_path)
+            df_csv = pd.read_csv(csv_path)
+            self.assertEqual(len(df_pq), 9)
+            self.assertEqual(len(df_csv), 9)
+            self.assertEqual(list(df_pq.columns), ["Q8", "date", "BC", "HM", "CM", "SSP"])
+            self.assertEqual(set(df_pq["BC"]), {"NEX-GDDP-CMIP6", "LS_monthly", "QM"})
+            self.assertEqual(set(df_pq["CM"]), {"ACCESS-CM2", "GFDL-ESM4", "CanESM5"})
+            self.assertEqual(set(df_pq["SSP"]), {"ssp245", "ssp585"})
+            self.assertEqual(set(df_pq["HM"]), {"HM0", "HM1", ""})
+
+            # Directly consumable by hydro_uq.data.load_ensemble_data (normalizes single Q8 -> Q)
+            uq_df = load_ensemble_data(pq_path)
+            self.assertEqual(detect_q_columns(uq_df), ["Q"])
+            self.assertEqual(detect_factor_columns(uq_df), ["SSP", "CM", "BC", "HM"])
+
+            # Verify multi-reach extraction and --no-csv option
+            out_dir_multi = tmp_path / "multi_out"
+            res = bind_swat_outputs(
+                SWATBinderConfig(
+                    reaches=[1, 8],
+                    input_dir=tmp_path,
+                    output_dir=out_dir_multi,
+                    write_csv=False,
+                    max_workers=1,
+                )
+            )
+            self.assertIsNone(res["csv"])
+            self.assertFalse((out_dir_multi / "mega_data.csv").exists())
+            df_multi = pd.read_parquet(res["parquet"])
+            self.assertIn("Q1", df_multi.columns)
+            self.assertIn("Q8", df_multi.columns)
+            self.assertEqual(len(df_multi), 9)
 
 
 if __name__ == "__main__":

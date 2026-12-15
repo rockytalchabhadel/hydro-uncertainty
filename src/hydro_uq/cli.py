@@ -27,6 +27,11 @@ from hydro_uq.config import (
 from hydro_uq.pipeline import run_full_pipeline
 from hydro_uq.plotting.distributions import plot_multi_area_distributions
 from hydro_uq.plotting.runner import run_plotting_pipeline
+from hydro_uq.swat_binder import (
+    add_swat_binder_arguments,
+    bind_swat_outputs,
+    build_swat_binder_config_from_args,
+)
 from hydro_uq.uq.runner import run_uq_pipeline
 
 
@@ -322,6 +327,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_bias_correction_arguments(p_bc)
 
+    # 7. Bind SWAT .rch simulation outputs into combined mega_data.parquet / .csv
+    p_bind = subparsers.add_parser(
+        "bind-swat",
+        help="Bind SWAT daily .rch outputs across BC/CM/SSP/HM runs into mega_data.parquet (input for UQ).",
+    )
+    add_swat_binder_arguments(p_bind)
+
     return parser
 
 
@@ -366,6 +378,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         download_cmip6_swat(build_download_config_from_args(args))
     elif args.command == "bias-correct":
         run_bias_correction_from_args(args)
+    elif args.command == "bind-swat":
+        bind_swat_outputs(build_swat_binder_config_from_args(args))
 
 
 if __name__ == "__main__":

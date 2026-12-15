@@ -8,12 +8,14 @@ A clean, modular, end-to-end Python pipeline for **CMIP6 climate forcing prepara
    - **NASA NEX-GDDP-CMIP6 Downloader** (`climate/cmip6_download.py`): Downloads daily precipitation (`pr`, converted to mm/day) and min/max temperature (`tasmax`, `tasmin`, converted to °C) from Google Earth Engine (`NASA/GDDP-CMIP6`) across 30 CMIP6 GCMs and SSP scenarios (`ssp245`, `ssp585`), stitching historical (1981–2014) and future (2015–2100) periods at station coordinates read from SWAT `pcp1.pcp` / `tmp1.tmp` template headers.
    - **Unified SWAT Bias Correction** (`climate/bias_correction.py`): Bias-corrects SWAT-format `.pcp` and `.tmp` ensembles against observed station files using **Monthly Linear Scaling** (`monthly_ls`), **Pentad (5-day) Linear Scaling** (`pentad_ls`), and **Monthly Empirical Quantile Mapping** (`qm`), with automatic station-count detection and JSON/YAML configuration support.
 
-2. **Uncertainty Quantification (`hydro_uq.uq`)** — Loads the combined ensemble file once and shares consistent multi-scale aggregations (`monthly_mean`, `monthly_max`, `seasonal_mean`, `seasonal_max`, `annual_mean`, `annual_max`, `doy`) across three complementary methods:
+2. **SWAT Output Binding (`hydro_uq.swat_binder`)** — After SWAT simulations complete across GCMs, SSPs, bias-correction methods, and hydrologic model parameterizations, binds all daily `.rch` files in parallel into a single combined `mega_data.parquet` (and chunked `mega_data.csv`) ready for uncertainty quantification and plotting.
+
+3. **Uncertainty Quantification (`hydro_uq.uq`)** — Loads the combined ensemble file once and shares consistent multi-scale aggregations (`monthly_mean`, `monthly_max`, `seasonal_mean`, `seasonal_max`, `annual_mean`, `annual_max`, `doy`) across three complementary methods:
    - **Hierarchical Variance Decomposition** (`uq/hierarchical.py`): Functional ANOVA / HDMR weighted variance decomposition computing main effects (`SSP`, `CM`, `BC`, `HM`), 2-way / 3-way / 4-way interactions, and unexplained residual variance.
    - **Random Forest** (`uq/random_forest.py`): Trajectory-grouped cross-validated $R^2$ (`--cv-strategy trajectory` by default, preventing the same simulation trajectory from spanning train and test folds), grouped impurity-based factor importances, and optional TreeSHAP 2-way / 3-way / 4-way interaction decomposition (`--compute-shap`).
    - **GAM Spline Ridge** (`uq/gam_spline.py`): Regularized additive categorical + optional cubic B-spline (`--include-year`) Ridge regression with trajectory-grouped cross-validated $R^2$ and model-agnostic grouped permutation decomposition for main effects and interaction residuals.
 
-3. **Plotting (`hydro_uq.plotting`)**:
+4. **Plotting (`hydro_uq.plotting`)**:
    - **Uncertainty Quantification Figures**:
      - Cross-scale summary comparison (`summary_comparison.png`): total explained variance / CV $R^2$ (top) and normalized factor + interaction composition (bottom) across Hierarchical, Random Forest, and GAM Spline.
      - Temporal evolution comparisons (`comparison_*.png`): 2×2 panels comparing Hierarchical, Random Forest, and GAM Spline across monthly, seasonal, annual, and day-of-year scales (both mean and extreme/max).
@@ -39,8 +41,9 @@ hydro-uncertainty/
 │   └── hydro_uq/
 │       ├── config.py           # Shared constants, palettes, and UQ/Plot dataclasses
 │       ├── data.py             # Parquet/CSV column-projected loader & scale aggregation
+│       ├── swat_binder.py      # SWAT .rch output binder -> mega_data.parquet / .csv
 │       ├── pipeline.py         # Connected end-to-end UQ + plotting orchestrator
-│       ├── cli.py              # `hydro-uq` CLI (`download-cmip6`, `bias-correct`, `run`, `uq`, `plot`, `plot-multi-area`)
+│       ├── cli.py              # `hydro-uq` CLI (`download-cmip6`, `bias-correct`, `bind-swat`, `run`, `uq`, `plot`, `plot-multi-area`)
 │       ├── climate/
 │       │   ├── cmip6_download.py   # NASA/GDDP-CMIP6 GEE downloader -> SWAT .pcp / .tmp
 │       │   └── bias_correction.py  # Unified SWAT bias correction (monthly_ls, pentad_ls, qm)
@@ -141,7 +144,20 @@ hydro-uq bias-correct --config bias_config.json
 
 Outputs are written to `<input-dir>_corrected` (Monthly LS), `<input-dir>_corrected_pentad` (Pentad LS), and `<input-dir>_corrected_QM` (Empirical QM), or inside a custom parent directory if `--output-dir` is provided.
 
-### 1. Run the Full Connected Pipeline (UQ + All Plots)
+### 1. Bind SWAT Simulation Outputs (`*.rch` -> `mega_data.parquet`)
+
+Once your SWAT models have been simulated for each climate model, SSP, bias-correction method, and hydrologic parameterization (`<HM>_<CM>_<SSP>.rch` under `output/<BC>/` or `<BC>/`), combine the daily reach outflows into a single ensemble Parquet/CSV file:
+
+```bash
+hydro-uq bind-swat \
+  --reaches 8 \
+  --input-dir path/to/swat_project \
+  --output-dir swat_binded_results
+```
+
+*(Pass multiple reach IDs with `--reaches 1 8 11`, customize folder-to-label mappings with `--bc-map FOLDER=LABEL ...`, or add `--no-csv` to write only `mega_data.parquet`.)*
+
+### 2. Run the Full Connected Pipeline (UQ + All Plots)
 
 Once you have your combined parquet file (e.g. `mega_data.parquet`):
 
@@ -170,7 +186,7 @@ hydro-uq run \
   --compute-shap --shap-sample-size 200
 ```
 
-### 2. Run Uncertainty Quantification Only
+### 3. Run Uncertainty Quantification Only
 
 ```bash
 hydro-uq uq \
@@ -183,7 +199,7 @@ hydro-uq uq \
 
 Available `--cv-strategy` options: `trajectory` (default, groups by full `(SSP, CM, BC, HM)` simulation run), `forcing` (`(SSP, CM, BC)`), `climate` (`(SSP, CM)`), `year_block` (contiguous multi-year blocks on monthly/seasonal scales, falling back to `trajectory` on annual/DOY), and `kfold` (legacy row-level random K-fold).
 
-### 3. Run Plotting Only (from Existing UQ CSVs and/or Parquet)
+### 4. Run Plotting Only (from Existing UQ CSVs and/or Parquet)
 
 ```bash
 hydro-uq plot \
@@ -194,7 +210,7 @@ hydro-uq plot \
   --station-name "Upper Pearl River"
 ```
 
-### 4. Multi-Watershed Comparison Plots
+### 5. Multi-Watershed Comparison Plots
 
 ```bash
 hydro-uq plot-multi-area \
