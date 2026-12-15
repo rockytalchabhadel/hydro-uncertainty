@@ -264,11 +264,11 @@ def read_header(template_path: Path, output_name: str) -> List[str]:
 
 
 def iter_year_dates(year: int) -> List[datetime]:
-    """Return all calendar dates for ``year``."""
+    """Return all calendar dates for ``year`` using half-open [Jan 1, next Jan 1)."""
     dates: List[datetime] = []
     current = datetime(year, 1, 1)
-    end = datetime(year, 12, 31)
-    while current <= end:
+    end = datetime(year + 1, 1, 1)
+    while current < end:
         dates.append(current)
         current += timedelta(days=1)
     return dates
