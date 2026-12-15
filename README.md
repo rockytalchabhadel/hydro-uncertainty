@@ -1,15 +1,19 @@
-# Hydrologic Projections: Uncertainty Quantification & Plotting (`hydro-uncertainty`)
+# Hydrologic Projections: Climate Forcing, Uncertainty Quantification & Plotting (`hydro-uncertainty`)
 
-A clean, modular, end-to-end Python pipeline for **uncertainty quantification** and **publication-grade visualization** of multi-model hydrologic climate projections from a single combined ensemble Parquet (or CSV) file.
+A clean, modular, end-to-end Python pipeline for **CMIP6 climate forcing preparation**, **uncertainty quantification**, and **publication-grade visualization** of multi-model hydrologic climate projections.
 
 ## Features
 
-1. **Uncertainty Quantification (`hydro_uq.uq`)** — Loads the combined ensemble file once and shares consistent multi-scale aggregations (`monthly_mean`, `monthly_max`, `seasonal_mean`, `seasonal_max`, `annual_mean`, `annual_max`, `doy`) across three complementary methods:
+1. **Climate Data Preparation (`hydro_uq.climate`)** — End-to-end SWAT climate forcing generation and bias correction:
+   - **NASA NEX-GDDP-CMIP6 Downloader** (`climate/cmip6_download.py`): Downloads daily precipitation (`pr`, converted to mm/day) and min/max temperature (`tasmax`, `tasmin`, converted to °C) from Google Earth Engine (`NASA/GDDP-CMIP6`) across 30 CMIP6 GCMs and SSP scenarios (`ssp245`, `ssp585`), stitching historical (1981–2014) and future (2015–2100) periods at station coordinates read from SWAT `pcp1.pcp` / `tmp1.tmp` template headers.
+   - **Unified SWAT Bias Correction** (`climate/bias_correction.py`): Bias-corrects SWAT-format `.pcp` and `.tmp` ensembles against observed station files using **Monthly Linear Scaling** (`monthly_ls`), **Pentad (5-day) Linear Scaling** (`pentad_ls`), and **Monthly Empirical Quantile Mapping** (`qm`), with automatic station-count detection and JSON/YAML configuration support.
+
+2. **Uncertainty Quantification (`hydro_uq.uq`)** — Loads the combined ensemble file once and shares consistent multi-scale aggregations (`monthly_mean`, `monthly_max`, `seasonal_mean`, `seasonal_max`, `annual_mean`, `annual_max`, `doy`) across three complementary methods:
    - **Hierarchical Variance Decomposition** (`uq/hierarchical.py`): Functional ANOVA / HDMR weighted variance decomposition computing main effects (`SSP`, `CM`, `BC`, `HM`), 2-way / 3-way / 4-way interactions, and unexplained residual variance.
    - **Random Forest** (`uq/random_forest.py`): Trajectory-grouped cross-validated $R^2$ (`--cv-strategy trajectory` by default, preventing the same simulation trajectory from spanning train and test folds), grouped impurity-based factor importances, and optional TreeSHAP 2-way / 3-way / 4-way interaction decomposition (`--compute-shap`).
    - **GAM Spline Ridge** (`uq/gam_spline.py`): Regularized additive categorical + optional cubic B-spline (`--include-year`) Ridge regression with trajectory-grouped cross-validated $R^2$ and model-agnostic grouped permutation decomposition for main effects and interaction residuals.
 
-2. **Plotting (`hydro_uq.plotting`)**:
+3. **Plotting (`hydro_uq.plotting`)**:
    - **Uncertainty Quantification Figures**:
      - Cross-scale summary comparison (`summary_comparison.png`): total explained variance / CV $R^2$ (top) and normalized factor + interaction composition (bottom) across Hierarchical, Random Forest, and GAM Spline.
      - Temporal evolution comparisons (`comparison_*.png`): 2×2 panels comparing Hierarchical, Random Forest, and GAM Spline across monthly, seasonal, annual, and day-of-year scales (both mean and extreme/max).
@@ -35,8 +39,11 @@ hydro-uncertainty/
 │   └── hydro_uq/
 │       ├── config.py           # Shared constants, palettes, and UQ/Plot dataclasses
 │       ├── data.py             # Parquet/CSV column-projected loader & scale aggregation
-│       ├── pipeline.py         # Connected end-to-end pipeline orchestrator
-│       ├── cli.py              # `hydro-uq` CLI (`run`, `uq`, `plot`, `plot-multi-area`)
+│       ├── pipeline.py         # Connected end-to-end UQ + plotting orchestrator
+│       ├── cli.py              # `hydro-uq` CLI (`download-cmip6`, `bias-correct`, `run`, `uq`, `plot`, `plot-multi-area`)
+│       ├── climate/
+│       │   ├── cmip6_download.py   # NASA/GDDP-CMIP6 GEE downloader -> SWAT .pcp / .tmp
+│       │   └── bias_correction.py  # Unified SWAT bias correction (monthly_ls, pentad_ls, qm)
 │       ├── uq/
 │       │   ├── hierarchical.py # Hierarchical (HDMR/Sobol-style) variance decomposition
 │       │   ├── random_forest.py# Random Forest CV R^2, importance, optional TreeSHAP
@@ -54,7 +61,8 @@ hydro-uncertainty/
 │           ├── study_area.py   # Optional GeoPandas/OSM watershed map
 │           └── runner.py       # Unified plotting orchestrator
 └── tests/
-    └── test_pipeline.py        # End-to-end automated test suite
+    ├── test_climate.py         # CMIP6 download & unified bias-correction unit tests
+    └── test_pipeline.py        # End-to-end UQ & plotting automated test suite
 ```
 
 ---
@@ -91,14 +99,47 @@ source .venv/bin/activate
 pip install -e .
 
 # Optional extras:
-# pip install -e ".[shap]"  # TreeSHAP interaction extraction for Random Forest
-# pip install -e ".[geo]"   # Study-area watershed maps (geopandas + contextily)
-# pip install -e ".[all]"   # Everything including pytest
+# pip install -e ".[climate]" # Google Earth Engine API (`download-cmip6`) + PyYAML configs
+# pip install -e ".[shap]"    # TreeSHAP interaction extraction for Random Forest
+# pip install -e ".[geo]"     # Study-area watershed maps (geopandas + contextily)
+# pip install -e ".[all]"     # Everything including pytest
 ```
 
 ---
 
 ## Quickstart
+
+### 0. Download CMIP6 Data & Run Unified Bias Correction (SWAT Forcing Prep)
+
+Download NASA NEX-GDDP-CMIP6 daily precipitation and temperature from Google Earth Engine using your SWAT station template files (`pcp1.pcp`, `tmp1.tmp`):
+
+```bash
+hydro-uq download-cmip6 \
+  --template-pcp path/to/pcp1.pcp \
+  --template-tmp path/to/tmp1.tmp \
+  --output-dir GDDP_CMIP6_PCP_TMP \
+  --scenarios ssp245 ssp585
+```
+
+*(Pass `--models ACCESS-CM2 GFDL-ESM4` to download a subset, `--ee-project YOUR_PROJECT` if required by your Earth Engine account, or `--skip-existing` to resume an interrupted run.)*
+
+Apply unified bias correction (`monthly_ls`, `pentad_ls`, `qm`, or `all`) to the downloaded `.pcp` and `.tmp` files:
+
+```bash
+# Run all 3 bias-correction methods for both precip and temp
+hydro-uq bias-correct \
+  --variable both \
+  --method all \
+  --input-dir GDDP_CMIP6_PCP_TMP \
+  --obs-pcp path/to/pcp1.pcp \
+  --obs-tmp path/to/tmp1.tmp
+
+# Or generate and use a JSON/YAML config file
+hydro-uq bias-correct --write-config-template bias_config.json
+hydro-uq bias-correct --config bias_config.json
+```
+
+Outputs are written to `<input-dir>_corrected` (Monthly LS), `<input-dir>_corrected_pentad` (Pentad LS), and `<input-dir>_corrected_QM` (Empirical QM), or inside a custom parent directory if `--output-dir` is provided.
 
 ### 1. Run the Full Connected Pipeline (UQ + All Plots)
 

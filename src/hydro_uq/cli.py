@@ -6,6 +6,15 @@ import argparse
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
+from hydro_uq.climate.bias_correction import (
+    add_bias_correction_arguments,
+    run_bias_correction_from_args,
+)
+from hydro_uq.climate.cmip6_download import (
+    add_download_arguments,
+    build_download_config_from_args,
+    download_cmip6_swat,
+)
 from hydro_uq.config import (
     ALL_CV_STRATEGIES,
     ALL_SCALES,
@@ -299,6 +308,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_multi.add_argument("--output-dir", default="results/multi_area", help="Output directory for figures.")
     p_multi.add_argument("--dpi", type=int, default=500, help="Output DPI (default: 500).")
 
+    # 5. Download NASA/GDDP-CMIP6 SWAT weather files via Earth Engine
+    p_cmip6 = subparsers.add_parser(
+        "download-cmip6",
+        help="Download NASA/GDDP-CMIP6 daily precip and temp into SWAT .pcp and .tmp files.",
+    )
+    add_download_arguments(p_cmip6)
+
+    # 6. Unified SWAT-format bias correction (monthly LS, pentad LS, QM)
+    p_bc = subparsers.add_parser(
+        "bias-correct",
+        help="Run unified SWAT bias correction (monthly_ls, pentad_ls, qm) for .pcp and .tmp files.",
+    )
+    add_bias_correction_arguments(p_bc)
+
     return parser
 
 
@@ -339,6 +362,10 @@ def main(argv: Optional[List[str]] = None) -> None:
             label, path = item.split("=", 1)
             area_files[label.strip()] = Path(path.strip())
         plot_multi_area_distributions(area_files=area_files, output_dir=args.output_dir, dpi=args.dpi)
+    elif args.command == "download-cmip6":
+        download_cmip6_swat(build_download_config_from_args(args))
+    elif args.command == "bias-correct":
+        run_bias_correction_from_args(args)
 
 
 if __name__ == "__main__":

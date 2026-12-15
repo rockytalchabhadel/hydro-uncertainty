@@ -5,14 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hydro-uncertainty"
 version = "1.0.0"
-description = "Unified uncertainty quantification (Hierarchical, Random Forest, GAM Spline) and hydrologic projection visualization pipeline."
+description = "Unified climate forcing preparation (CMIP6 download & bias correction), uncertainty quantification (Hierarchical, Random Forest, GAM Spline), and hydrologic projection visualization pipeline."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [
     { name = "Hydrologic Projections Research Team" }
 ]
-keywords = ["hydrology", "climate-projections", "uncertainty-quantification", "random-forest", "gam", "variance-decomposition"]
+keywords = ["hydrology", "climate-projections", "cmip6", "bias-correction", "uncertainty-quantification", "random-forest", "gam", "variance-decomposition"]
 dependencies = [
     "numpy>=1.24",
     "pandas>=2.0",
@@ -25,10 +25,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+climate = ["earthengine-api>=0.1.380", "pyyaml>=6.0"]
 shap = ["shap>=0.44"]
 geo = ["geopandas>=0.14", "contextily>=1.5"]
 dev = ["pytest>=7.4"]
-all = ["shap>=0.44", "geopandas>=0.14", "contextily>=1.5", "pytest>=7.4"]
+all = ["earthengine-api>=0.1.380", "pyyaml>=6.0", "shap>=0.44", "geopandas>=0.14", "contextily>=1.5", "pytest>=7.4"]
 
 [project.scripts]
 hydro-uq = "hydro_uq.cli:main"

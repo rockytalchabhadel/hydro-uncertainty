@@ -8,6 +8,8 @@ seaborn>=0.12
 tqdm>=4.65
 
 # Optional extras:
-# shap>=0.44        # Required only when --compute-shap is enabled for Random Forest
-# geopandas>=0.14   # Required only for study-area watershed maps
-# contextily>=1.5   # Optional OSM basemap tiles for study-area maps
+# earthengine-api>=0.1.380  # Required only for `hydro-uq download-cmip6` (NASA/GDDP-CMIP6 via GEE)
+# pyyaml>=6.0               # Required only for YAML bias-correction config files (.yml/.yaml)
+# shap>=0.44                # Required only when --compute-shap is enabled for Random Forest
+# geopandas>=0.14           # Required only for study-area watershed maps
+# contextily>=1.5           # Optional OSM basemap tiles for study-area maps
