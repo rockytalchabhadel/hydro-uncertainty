@@ -412,7 +412,7 @@ class TestUnifiedBiasCorrection(unittest.TestCase):
                 auto_detect_sites=True,
             )
             outputs = run_bias_correction(cfg)
-            self.assertEqual(set(outputs.keys()), {"monthly_ls", "pentad_ls", "qm"})
+            self.assertEqual(set(outputs.keys()), {"monthly_ls", "pentad_ls", "qm", "eqm_lin"})
             for method, paths in outputs.items():
                 self.assertEqual(len(paths), 2, f"Expected pcp+tmp outputs for {method}")
                 for p in paths:
@@ -447,6 +447,103 @@ class TestUnifiedBiasCorrection(unittest.TestCase):
             )
             qm_tmp_ref = qm_tmp_df[qm_tmp_df["Year"] <= 2001]
             self.assertAlmostEqual(qm_tmp_ref["tmax_1"].mean(), obs_tmp_df["tmax_1"].mean(), places=1)
+
+            # Verify EQM-LIN produces non-negative precipitation and removes temp bias
+            eqm_pcp_df, _, _ = parse_pcp_file(
+                tmp_path / "GDDP_CMIP6_PCP_TMP_corrected_EQMLIN" / mod_pcp.name, num_sites=2
+            )
+            self.assertTrue((eqm_pcp_df["pcp_1"] >= 0.0).all())
+            eqm_tmp_df, _, _ = parse_tmp_file(
+                tmp_path / "GDDP_CMIP6_PCP_TMP_corrected_EQMLIN" / mod_tmp.name, num_sites=2
+            )
+            eqm_tmp_ref = eqm_tmp_df[eqm_tmp_df["Year"] <= 2001]
+            self.assertAlmostEqual(eqm_tmp_ref["tmax_1"].mean(), obs_tmp_df["tmax_1"].mean(), places=1)
+
+    def test_qm_wet_day_frequency_adjustment_and_eqmlin_extremes(self) -> None:
+        """Verify QM/EQM-LIN eliminate GCM drizzle inflation and preserve future extremes."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            obs_pcp = tmp_path / "pcp1.pcp"
+            obs_tmp = tmp_path / "tmp1.tmp"
+            in_dir = tmp_path / "GDDP_CMIP6_PCP_TMP"
+            in_dir.mkdir()
+            mod_pcp = in_dir / "GCM_ssp585_pcp1.pcp"
+            mod_tmp = in_dir / "GCM_ssp585_tmp1.tmp"
+
+            rng = np.random.default_rng(123)
+            obs_pcp_map = {}
+            mod_pcp_map = {}
+            obs_tmp_map = {}
+            mod_tmp_map = {}
+            for year in range(2000, 2007):
+                dt = datetime(year, 1, 1)
+                end = datetime(year, 12, 31)
+                while dt <= end:
+                    # Obs wet ~25% of days (mean ~4 mm/day); model drizzles ~60% of days (mean ~3.5 mm/day)
+                    obs_p = float(rng.exponential(16.0)) if rng.random() < 0.25 else 0.0
+                    mod_p = float(rng.exponential(5.8)) if rng.random() < 0.60 else 0.0
+                    if year == 2006 and dt.month == 7 and dt.day == 15:
+                        mod_p = 120.0  # Future extreme exceeding historical max
+                    obs_pcp_map[dt] = [min(obs_p, 250.0)]
+                    mod_pcp_map[dt] = [min(mod_p, 250.0)]
+
+                    season = 10.0 * np.sin(2.0 * np.pi * dt.month / 12.0)
+                    warming = 5.0 if year == 2006 else 0.0
+                    otx = 22.0 + season + float(rng.normal(0, 2.0))
+                    otn = 10.0 + season + float(rng.normal(0, 2.0))
+                    obs_tmp_map[dt] = [(otx, otn)]
+                    # Model +2C warm bias in ref + +5C warming in future year 2006
+                    mod_tmp_map[dt] = [(otx + 2.0 + warming, otn + 2.0 + warming)]
+                    dt += timedelta(days=1)
+
+            _write_swat_pcp(obs_pcp, 2000, 2004, lambda dt, _n: obs_pcp_map[dt], n_sites=1)
+            _write_swat_pcp(mod_pcp, 2000, 2006, lambda dt, _n: mod_pcp_map[dt], n_sites=1)
+            _write_swat_tmp(obs_tmp, 2000, 2004, lambda dt, _n: obs_tmp_map[dt], n_sites=1)
+            _write_swat_tmp(mod_tmp, 2000, 2006, lambda dt, _n: mod_tmp_map[dt], n_sites=1)
+
+            # Check leap-year Dec 31 pentad assignment (2000 is leap year -> Jday 366 -> pentad 73)
+            obs_df, _, _ = parse_pcp_file(obs_pcp, num_sites=1)
+            dec31_leap = obs_df[(obs_df["Year"] == 2000) & (obs_df["Jday"] == 366)].iloc[0]
+            self.assertEqual(int(dec31_leap["pentad"]), 73)
+
+            obs_mean_pcp = float(obs_df["pcp_1"].mean())
+            obs_wet_freq = float((obs_df["pcp_1"] >= 0.1).mean())
+            obs_tmp_df, _, _ = parse_tmp_file(obs_tmp, num_sites=1)
+            obs_max_tmax = float(obs_tmp_df["tmax_1"].max())
+
+            for scope in ("monthly", "overall"):
+                out_root = tmp_path / f"out_{scope}"
+                for method in ("qm", "eqm_lin"):
+                    cfg = BiasCorrectionConfig(
+                        variable="both",
+                        method=method,
+                        input_dir=in_dir,
+                        output_dir=out_root,
+                        obs_pcp=obs_pcp,
+                        obs_tmp=obs_tmp,
+                        ref_start=2000,
+                        ref_end=2004,
+                        qm_scope=scope,
+                        wet_day_freq_adjust=True,
+                        tail_extrapolation="linear",
+                        auto_detect_sites=True,
+                    )
+                    res = run_bias_correction(cfg)
+                    pcp_out = [p for p in res[method] if p.suffix == ".pcp"][0]
+                    tmp_out = [p for p in res[method] if p.suffix == ".tmp"][0]
+
+                    p_df, _, _ = parse_pcp_file(pcp_out, num_sites=1)
+                    p_ref = p_df[p_df["Year"] <= 2004]
+                    # Wet-day frequency must closely match obs (~0.25), NOT model (~0.60)
+                    mod_wet_freq = float((p_ref["pcp_1"] >= 0.1).mean())
+                    self.assertLess(abs(mod_wet_freq - obs_wet_freq), 0.03)
+                    # Historical mean precipitation must NOT suffer +100% drizzle inflation
+                    self.assertLess(abs(float(p_ref["pcp_1"].mean()) - obs_mean_pcp) / obs_mean_pcp, 0.15)
+
+                    # Future extreme temperature (+5C warming in 2006) must NOT be clamped to historical max
+                    t_df, _, _ = parse_tmp_file(tmp_out, num_sites=1)
+                    fut_max_tmax = float(t_df[t_df["Year"] == 2006]["tmax_1"].max())
+                    self.assertGreater(fut_max_tmax, obs_max_tmax + 2.0)
 
     def test_single_site_parsing_and_config_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -526,10 +623,12 @@ class TestSWATOutputBinder(unittest.TestCase):
             f1 = tmp_path / "output" / "GDDP_CMIP6_PCP_TMP" / "HM0_ACCESS-CM2_ssp245.rch"
             f2 = tmp_path / "GDDP_CMIP6_PCP_TMP_corrected_QM" / "HM1_GFDL-ESM4_ssp585.rch"
             f3 = tmp_path / "GDDP_CMIP6_PCP_TMP_corrected" / "CanESM5_ssp245.rch"
+            f4 = tmp_path / "GDDP_CMIP6_PCP_TMP_corrected_EQMLIN" / "HM1_ACCESS-CM2_ssp585.rch"
 
             self._write_mock_rch(f1, 3, {1: [1.0, 2.0, 3.0], 8: [10.5, 11.5, 12.5]})
             self._write_mock_rch(f2, 3, {1: [4.0, 5.0, 6.0], 8: [20.0, 21.0, 22.0]})
             self._write_mock_rch(f3, 3, {1: [7.0, 8.0, 9.0], 8: [30.0, 31.0, 32.0]})
+            self._write_mock_rch(f4, 3, {1: [2.0, 3.0, 4.0], 8: [15.0, 16.0, 17.0]})
 
             out_dir = tmp_path / "swat_binded_results"
             cli_main(
@@ -557,10 +656,10 @@ class TestSWATOutputBinder(unittest.TestCase):
 
             df_pq = pd.read_parquet(pq_path)
             df_csv = pd.read_csv(csv_path)
-            self.assertEqual(len(df_pq), 9)
-            self.assertEqual(len(df_csv), 9)
+            self.assertEqual(len(df_pq), 12)
+            self.assertEqual(len(df_csv), 12)
             self.assertEqual(list(df_pq.columns), ["Q8", "date", "BC", "HM", "CM", "SSP"])
-            self.assertEqual(set(df_pq["BC"]), {"NEX-GDDP-CMIP6", "LS_monthly", "QM"})
+            self.assertEqual(set(df_pq["BC"]), {"NEX-GDDP-CMIP6", "LS_monthly", "QM", "EQM_LIN"})
             self.assertEqual(set(df_pq["CM"]), {"ACCESS-CM2", "GFDL-ESM4", "CanESM5"})
             self.assertEqual(set(df_pq["SSP"]), {"ssp245", "ssp585"})
             self.assertEqual(set(df_pq["HM"]), {"HM0", "HM1", ""})
@@ -586,7 +685,7 @@ class TestSWATOutputBinder(unittest.TestCase):
             df_multi = pd.read_parquet(res["parquet"])
             self.assertIn("Q1", df_multi.columns)
             self.assertIn("Q8", df_multi.columns)
-            self.assertEqual(len(df_multi), 9)
+            self.assertEqual(len(df_multi), 12)
 
 
 if __name__ == "__main__":

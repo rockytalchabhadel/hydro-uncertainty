@@ -3,15 +3,19 @@
 Supported methods:
 - ``monthly_ls``: Monthly linear scaling
 - ``pentad_ls``: Pentad (5-day) linear scaling
-- ``qm``: Monthly empirical quantile mapping
+- ``qm``: Empirical quantile mapping with wet-day frequency adjustment (Gudmundsson et al., 2012)
+  and optional non-clamping linear tail extrapolation (monthly or overall scope)
+- ``eqm_lin``: Hybrid Empirical Quantile Mapping for Extremes (EQM-LIN; Holthuijzen et al., 2022;
+  Rahimi, Talchabhadel et al., 2024, Earth's Future, doi:10.1029/2024EF004531)
 
 Supported variables:
-- ``pcp``: precipitation (``*.pcp``), multiplicative LS and wet-day threshold QM
-- ``tmp``: temperature (``*.tmp``), additive LS and empirical temperature QM
+- ``pcp``: precipitation (``*.pcp``), multiplicative LS and wet-day-frequency-adjusted QM / EQM-LIN
+- ``tmp``: temperature (``*.tmp``), additive LS and empirical temperature QM / EQM-LIN
 
 Examples:
     hydro-uq bias-correct --variable both --method all
     hydro-uq bias-correct --variable pcp --method qm
+    hydro-uq bias-correct --variable both --method eqm_lin --qm-scope monthly
     hydro-uq bias-correct --variable tmp --method pentad_ls --input-dir GDDP_CMIP6_PCP_TMP
     hydro-uq bias-correct --config bias_config.json
 """
@@ -23,7 +27,7 @@ from dataclasses import dataclass
 import glob
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -32,11 +36,17 @@ import pandas as pd
 DEFAULT_REFERENCE_START = 1985
 DEFAULT_REFERENCE_END = 2014
 DEFAULT_NUM_QUANTILES = 100
+DEFAULT_EQMLIN_NUM_QUANTILES = 1001
 DEFAULT_ZERO_THRESHOLD = 0.1
 DEFAULT_NUM_SITES = 11
+DEFAULT_QM_SCOPE = "monthly"
+DEFAULT_TAIL_EXTRAPOLATION = "linear"
+DEFAULT_EQMLIN_FALLBACK_QTHRESH = 0.95
 
-ALL_BIAS_METHODS: List[str] = ["monthly_ls", "pentad_ls", "qm"]
+ALL_BIAS_METHODS: List[str] = ["monthly_ls", "pentad_ls", "qm", "eqm_lin"]
 ALL_BIAS_VARIABLES: List[str] = ["pcp", "tmp"]
+ALL_QM_SCOPES: List[str] = ["monthly", "overall"]
+ALL_TAIL_MODES: List[str] = ["linear", "clamp"]
 
 DEFAULT_BIAS_CONFIG: Dict[str, Any] = {
     "variable": "both",
@@ -44,7 +54,14 @@ DEFAULT_BIAS_CONFIG: Dict[str, Any] = {
     "input_dir": "GDDP_CMIP6_PCP_TMP",
     "obs_files": {"pcp": "pcp1.pcp", "tmp": "tmp1.tmp"},
     "reference_period": {"start": DEFAULT_REFERENCE_START, "end": DEFAULT_REFERENCE_END},
-    "qm": {"num_quantiles": DEFAULT_NUM_QUANTILES, "zero_threshold": DEFAULT_ZERO_THRESHOLD},
+    "qm": {
+        "num_quantiles": DEFAULT_NUM_QUANTILES,
+        "zero_threshold": DEFAULT_ZERO_THRESHOLD,
+        "scope": DEFAULT_QM_SCOPE,
+        "wet_day_freq_adjust": True,
+        "tail_extrapolation": DEFAULT_TAIL_EXTRAPOLATION,
+        "eqmlin_qthresh": None,
+    },
     "num_sites": {"pcp": DEFAULT_NUM_SITES, "tmp": DEFAULT_NUM_SITES},
     "auto_detect_sites": True,
 }
@@ -73,6 +90,10 @@ class BiasCorrectionConfig:
     ref_end: int = DEFAULT_REFERENCE_END
     num_quantiles: int = DEFAULT_NUM_QUANTILES
     zero_threshold: float = DEFAULT_ZERO_THRESHOLD
+    qm_scope: str = DEFAULT_QM_SCOPE
+    wet_day_freq_adjust: bool = True
+    tail_extrapolation: str = DEFAULT_TAIL_EXTRAPOLATION
+    eqmlin_qthresh: Optional[float] = None
     num_sites_pcp: Optional[int] = None
     num_sites_tmp: Optional[int] = None
     default_num_sites_pcp: int = DEFAULT_NUM_SITES
@@ -130,7 +151,7 @@ def parse_pcp_file(filepath: Path, num_sites: int) -> Tuple[pd.DataFrame, List[s
     df[pcp_cols] = df[pcp_cols].astype(float)
     df["date"] = pd.to_datetime(df["Year"].astype(str), format="%Y") + pd.to_timedelta(df["Jday"] - 1, unit="D")
     df["month"] = df["date"].dt.month
-    df["pentad"] = ((df["Jday"] - 1) // 5) + 1
+    df["pentad"] = np.minimum(((df["Jday"] - 1) // 5) + 1, 73).astype(int)
 
     return df, header_lines, pcp_cols
 
@@ -162,7 +183,7 @@ def parse_tmp_file(filepath: Path, num_sites: int) -> Tuple[pd.DataFrame, List[s
     df[all_cols] = df[all_cols].astype(float)
     df["date"] = pd.to_datetime(df["Year"].astype(str), format="%Y") + pd.to_timedelta(df["Jday"] - 1, unit="D")
     df["month"] = df["date"].dt.month
-    df["pentad"] = ((df["Jday"] - 1) // 5) + 1
+    df["pentad"] = np.minimum(((df["Jday"] - 1) // 5) + 1, 73).astype(int)
 
     return df, header_lines, all_cols
 
@@ -354,6 +375,313 @@ def apply_ls(
     return corrected
 
 
+def fit_qmap_quant_1d(
+    obs: np.ndarray,
+    mod: np.ndarray,
+    is_pcp: bool,
+    zero_threshold: float = DEFAULT_ZERO_THRESHOLD,
+    num_quantiles: int = DEFAULT_NUM_QUANTILES,
+    wet_day_freq_adjust: bool = True,
+) -> Dict[str, Any]:
+    """Fit empirical quantile mapping transfer function (``qmap::fitQmapQUANT``).
+
+    When ``is_pcp`` and ``wet_day_freq_adjust`` are True, computes the observed dry-day
+    fraction ``p0_obs = P(obs < zero_threshold)`` and sets the model wet-day cutoff to
+    ``w_mod = Q_mod(p0_obs)`` (Gudmundsson et al., 2012), preventing wet-day drizzle
+    frequency inflation when coarse GCM grids have more wet days than point/high-res obs.
+    """
+    obs_clean = obs[np.isfinite(obs)]
+    mod_clean = mod[np.isfinite(mod)]
+    n_q = max(2, int(num_quantiles))
+    probs = np.linspace(0.0, 1.0, n_q)
+
+    if is_pcp:
+        if len(obs_clean) == 0 or len(mod_clean) == 0:
+            return {
+                "w_mod": float(zero_threshold),
+                "modq": np.array([0.0, 1.0]),
+                "fitq": np.array([0.0, 0.0]),
+                "probs": probs,
+            }
+        if wet_day_freq_adjust:
+            p0_obs = float(np.mean(obs_clean < zero_threshold))
+            if p0_obs >= 1.0:
+                return {
+                    "w_mod": float("inf"),
+                    "modq": np.array([0.0, 1.0]),
+                    "fitq": np.array([0.0, 0.0]),
+                    "probs": probs,
+                }
+            w_mod = float(np.quantile(mod_clean, p0_obs)) if p0_obs > 0.0 else 0.0
+            # Guard against exact-zero ties in model when obs has dry days: ensure w_mod >= zero_threshold if mod is all 0
+            if p0_obs > 0.0 and w_mod <= 0.0:
+                w_mod = float(zero_threshold)
+        else:
+            w_mod = float(zero_threshold)
+
+        obs_wet = obs_clean[obs_clean >= zero_threshold]
+        mod_wet = mod_clean[mod_clean >= w_mod]
+        if len(obs_wet) == 0 or len(mod_wet) == 0:
+            return {
+                "w_mod": w_mod,
+                "modq": np.array([0.0, 1.0]),
+                "fitq": np.array([0.0, 0.0]),
+                "probs": probs,
+            }
+        modq = np.quantile(mod_wet, probs)
+        fitq = np.quantile(obs_wet, probs)
+        return {"w_mod": w_mod, "modq": modq, "fitq": fitq, "probs": probs}
+
+    if len(obs_clean) == 0 or len(mod_clean) == 0:
+        return {
+            "w_mod": -float("inf"),
+            "modq": np.array([0.0, 1.0]),
+            "fitq": np.array([0.0, 1.0]),
+            "probs": probs,
+        }
+    modq = np.quantile(mod_clean, probs)
+    fitq = np.quantile(obs_clean, probs)
+    return {"w_mod": -float("inf"), "modq": modq, "fitq": fitq, "probs": probs}
+
+
+def apply_qmap_1d(
+    vals: np.ndarray,
+    tf: Dict[str, Any],
+    is_pcp: bool,
+    tail_extrapolation: str = DEFAULT_TAIL_EXTRAPOLATION,
+    q_thresh: Optional[float] = None,
+    x_thresh_hi: Optional[float] = None,
+) -> np.ndarray:
+    """Apply EQM (``q_thresh=None``) or EQM-LIN (``q_thresh`` in (0, 1)) to a 1D array."""
+    modq = tf["modq"]
+    fitq = tf["fitq"]
+    probs = tf["probs"]
+    w_mod = tf["w_mod"]
+    arr = np.asarray(vals, dtype=float)
+    out = np.empty_like(arr, dtype=float)
+
+    if is_pcp:
+        dry = ~np.isfinite(arr) | (arr < w_mod)
+        out[dry] = 0.0
+        wet = ~dry
+        if not np.any(wet):
+            return out
+        x = arr[wet]
+        if q_thresh is not None:
+            # EQM-LIN (Holthuijzen et al., 2022; Rahimi, Talchabhadel et al., 2024)
+            if x_thresh_hi is None:
+                idx_hi = min(int(np.searchsorted(probs, q_thresh, side="left")), len(modq) - 1)
+            else:
+                idx_hi = min(int(np.searchsorted(modq, x_thresh_hi, side="left")), len(modq) - 1)
+            x_hi = float(modq[idx_hi])
+            delta_hi = float(fitq[idx_hi] - modq[idx_hi])
+            y = np.interp(x, modq, fitq, left=fitq[0], right=fitq[-1])
+            hi_mask = x >= x_hi
+            if np.any(hi_mask):
+                y[hi_mask] = x[hi_mask] + delta_hi
+        else:
+            y = np.interp(x, modq, fitq, left=fitq[0], right=fitq[-1])
+            if tail_extrapolation == "linear":
+                hi_mask = x > modq[-1]
+                if np.any(hi_mask):
+                    y[hi_mask] = x[hi_mask] + (fitq[-1] - modq[-1])
+        out[wet] = np.maximum(y, 0.0)
+        return out
+
+    # Temperature (continuous, symmetric upper & lower tails)
+    out = np.interp(arr, modq, fitq, left=fitq[0], right=fitq[-1])
+    if q_thresh is not None:
+        idx_hi = min(int(np.searchsorted(probs, q_thresh, side="left")), len(modq) - 1)
+        idx_lo = max(int(np.searchsorted(probs, 1.0 - q_thresh, side="right")) - 1, 0)
+        x_hi, delta_hi = float(modq[idx_hi]), float(fitq[idx_hi] - modq[idx_hi])
+        x_lo, delta_lo = float(modq[idx_lo]), float(fitq[idx_lo] - modq[idx_lo])
+        hi_mask = arr >= x_hi
+        lo_mask = arr <= x_lo
+        if np.any(hi_mask):
+            out[hi_mask] = arr[hi_mask] + delta_hi
+        if np.any(lo_mask):
+            out[lo_mask] = arr[lo_mask] + delta_lo
+    elif tail_extrapolation == "linear":
+        hi_mask = arr > modq[-1]
+        lo_mask = arr < modq[0]
+        if np.any(hi_mask):
+            out[hi_mask] = arr[hi_mask] + (fitq[-1] - modq[-1])
+        if np.any(lo_mask):
+            out[lo_mask] = arr[lo_mask] + (fitq[0] - modq[0])
+    return out
+
+
+def select_eqmlin_threshold_cv(
+    obs_ref: pd.DataFrame,
+    model_ref: pd.DataFrame,
+    value_cols: Sequence[str],
+    is_pcp: bool,
+    qm_scope: str = DEFAULT_QM_SCOPE,
+    zero_threshold: float = DEFAULT_ZERO_THRESHOLD,
+    num_quantiles: int = DEFAULT_EQMLIN_NUM_QUANTILES,
+    wet_day_freq_adjust: bool = True,
+    candidates: Optional[Sequence[float]] = None,
+) -> float:
+    """Select EQM-LIN transition threshold ``Q_thresh`` via 5-fold contiguous-year CV minimizing MAE95.
+
+    Matches Holthuijzen et al. (2022) ``FindThreshold.R``. Falls back to
+    ``DEFAULT_EQMLIN_FALLBACK_QTHRESH`` (0.95) when fewer than 5 reference years exist.
+    """
+    years = sorted(set(obs_ref["Year"].unique()).intersection(set(model_ref["Year"].unique())))
+    if len(years) < 5:
+        return DEFAULT_EQMLIN_FALLBACK_QTHRESH
+
+    cand_list = list(candidates) if candidates is not None else [round(x, 2) for x in np.arange(0.65, 0.96, 0.05)]
+    folds = [set(f) for f in np.array_split(years, 5)]
+    q_eval = np.linspace(0.95, 0.999, 50)
+    # Sample up to 3 evenly spaced station columns for fast CV selection
+    cols = list(value_cols)
+    if len(cols) > 3:
+        idxs = sorted({0, len(cols) // 2, len(cols) - 1})
+        cols = [cols[idx] for idx in idxs]
+
+    best_q = DEFAULT_EQMLIN_FALLBACK_QTHRESH
+    best_mae95 = float("inf")
+    for qt in cand_list:
+        col_maes = []
+        for col in cols:
+            preds = []
+            trues = []
+            for f_set in folds:
+                o_tr = obs_ref[~obs_ref["Year"].isin(f_set)]
+                m_tr = model_ref[~model_ref["Year"].isin(f_set)]
+                o_te = obs_ref[obs_ref["Year"].isin(f_set)]
+                m_te = model_ref[model_ref["Year"].isin(f_set)]
+                if o_tr.empty or m_tr.empty or o_te.empty or m_te.empty:
+                    continue
+
+                if qm_scope == "overall":
+                    tf = fit_qmap_quant_1d(
+                        o_tr[col].to_numpy(dtype=float),
+                        m_tr[col].to_numpy(dtype=float),
+                        is_pcp=is_pcp,
+                        zero_threshold=zero_threshold,
+                        num_quantiles=num_quantiles,
+                        wet_day_freq_adjust=wet_day_freq_adjust,
+                    )
+                    p = apply_qmap_1d(m_te[col].to_numpy(dtype=float), tf, is_pcp=is_pcp, q_thresh=qt)
+                else:
+                    p = np.empty(len(m_te), dtype=float)
+                    x_global = None
+                    if is_pcp:
+                        mw = m_tr[col].to_numpy(dtype=float)
+                        mw = mw[np.isfinite(mw) & (mw > 0.0)]
+                        x_global = float(np.quantile(mw, qt)) if len(mw) > 0 else None
+                    for month in range(1, 13):
+                        te_mask = (m_te["month"] == month).to_numpy()
+                        if not np.any(te_mask):
+                            continue
+                        om = o_tr[o_tr["month"] == month][col].to_numpy(dtype=float)
+                        mm = m_tr[m_tr["month"] == month][col].to_numpy(dtype=float)
+                        tf = fit_qmap_quant_1d(
+                            om,
+                            mm,
+                            is_pcp=is_pcp,
+                            zero_threshold=zero_threshold,
+                            num_quantiles=num_quantiles,
+                            wet_day_freq_adjust=wet_day_freq_adjust,
+                        )
+                        p[te_mask] = apply_qmap_1d(
+                            m_te[col].to_numpy(dtype=float)[te_mask],
+                            tf,
+                            is_pcp=is_pcp,
+                            q_thresh=qt,
+                            x_thresh_hi=x_global,
+                        )
+                preds.append(p)
+                trues.append(o_te[col].to_numpy(dtype=float))
+            if preds:
+                p_all = np.concatenate(preds)
+                o_all = np.concatenate(trues)
+                col_maes.append(float(np.mean(np.abs(np.quantile(p_all, q_eval) - np.quantile(o_all, q_eval)))))
+        if col_maes:
+            mean_mae = float(np.mean(col_maes))
+            if mean_mae < best_mae95:
+                best_mae95 = mean_mae
+                best_q = qt
+    return best_q
+
+
+def apply_qm_or_eqmlin(
+    obs_ref: pd.DataFrame,
+    model_ref: pd.DataFrame,
+    model_df: pd.DataFrame,
+    value_cols: List[str],
+    is_pcp: bool,
+    qm_scope: str = DEFAULT_QM_SCOPE,
+    num_quantiles: int = DEFAULT_NUM_QUANTILES,
+    zero_threshold: float = DEFAULT_ZERO_THRESHOLD,
+    wet_day_freq_adjust: bool = True,
+    tail_extrapolation: str = DEFAULT_TAIL_EXTRAPOLATION,
+    q_thresh: Optional[float] = None,
+) -> pd.DataFrame:
+    """Apply wet-day-frequency-adjusted QM or EQM-LIN in monthly or overall scope."""
+    if qm_scope not in {"monthly", "overall"}:
+        raise ValueError(f"Unsupported qm_scope: {qm_scope!r}. Use 'monthly' or 'overall'.")
+    if tail_extrapolation not in {"linear", "clamp"}:
+        raise ValueError(f"Unsupported tail_extrapolation: {tail_extrapolation!r}. Use 'linear' or 'clamp'.")
+
+    corrected = model_df.copy()
+    if qm_scope == "overall":
+        for col in value_cols:
+            tf = fit_qmap_quant_1d(
+                obs=obs_ref[col].to_numpy(dtype=float),
+                mod=model_ref[col].to_numpy(dtype=float),
+                is_pcp=is_pcp,
+                zero_threshold=zero_threshold,
+                num_quantiles=num_quantiles,
+                wet_day_freq_adjust=wet_day_freq_adjust,
+            )
+            corrected[col] = apply_qmap_1d(
+                vals=corrected[col].to_numpy(dtype=float),
+                tf=tf,
+                is_pcp=is_pcp,
+                tail_extrapolation=tail_extrapolation,
+                q_thresh=q_thresh,
+            )
+        return corrected
+
+    # Monthly scope: for EQM-LIN precip, compute global wet-day threshold per site (Holthuijzen 2022)
+    x_global_by_col: Dict[str, Optional[float]] = {}
+    for col in value_cols:
+        if is_pcp and q_thresh is not None:
+            mw = model_ref[col].to_numpy(dtype=float)
+            mw = mw[np.isfinite(mw) & (mw > 0.0)]
+            x_global_by_col[col] = float(np.quantile(mw, q_thresh)) if len(mw) > 0 else None
+        else:
+            x_global_by_col[col] = None
+
+    for month in range(1, 13):
+        month_mask = (corrected["month"] == month).to_numpy()
+        if not np.any(month_mask):
+            continue
+        obs_m = obs_ref[obs_ref["month"] == month]
+        mod_m = model_ref[model_ref["month"] == month]
+        for col in value_cols:
+            tf = fit_qmap_quant_1d(
+                obs=obs_m[col].to_numpy(dtype=float),
+                mod=mod_m[col].to_numpy(dtype=float),
+                is_pcp=is_pcp,
+                zero_threshold=zero_threshold,
+                num_quantiles=num_quantiles,
+                wet_day_freq_adjust=wet_day_freq_adjust,
+            )
+            corrected.loc[month_mask, col] = apply_qmap_1d(
+                vals=corrected.loc[month_mask, col].to_numpy(dtype=float),
+                tf=tf,
+                is_pcp=is_pcp,
+                tail_extrapolation=tail_extrapolation,
+                q_thresh=q_thresh,
+                x_thresh_hi=x_global_by_col[col],
+            )
+    return corrected
+
+
 def build_monthly_quantiles_temp(
     ref_df: pd.DataFrame,
     value_cols: List[str],
@@ -402,6 +730,7 @@ def apply_monthly_qm_temp(
     obs_quantiles: Dict[int, Dict[str, np.ndarray]],
     model_quantiles: Dict[int, Dict[str, np.ndarray]],
     value_cols: List[str],
+    tail_extrapolation: str = DEFAULT_TAIL_EXTRAPOLATION,
 ) -> pd.DataFrame:
     corrected = model_df.copy()
 
@@ -413,13 +742,16 @@ def apply_monthly_qm_temp(
         for col in value_cols:
             obs_q = obs_quantiles[month][col]
             mod_q = model_quantiles[month][col]
-            corrected.loc[month_mask, col] = np.interp(
-                corrected.loc[month_mask, col].to_numpy(),
-                mod_q,
-                obs_q,
-                left=obs_q[0],
-                right=obs_q[-1],
-            )
+            vals = corrected.loc[month_mask, col].to_numpy(dtype=float)
+            mapped = np.interp(vals, mod_q, obs_q, left=obs_q[0], right=obs_q[-1])
+            if tail_extrapolation == "linear":
+                hi_mask = vals > mod_q[-1]
+                lo_mask = vals < mod_q[0]
+                if np.any(hi_mask):
+                    mapped[hi_mask] = vals[hi_mask] + (obs_q[-1] - mod_q[-1])
+                if np.any(lo_mask):
+                    mapped[lo_mask] = vals[lo_mask] + (obs_q[0] - mod_q[0])
+            corrected.loc[month_mask, col] = mapped
 
     return corrected
 
@@ -430,6 +762,8 @@ def apply_monthly_qm_pcp(
     model_quantiles: Dict[int, Dict[str, np.ndarray]],
     value_cols: List[str],
     zero_threshold: float,
+    model_wet_thresholds: Optional[Dict[int, Dict[str, float]]] = None,
+    tail_extrapolation: str = DEFAULT_TAIL_EXTRAPOLATION,
 ) -> pd.DataFrame:
     corrected = model_df.copy()
 
@@ -441,20 +775,24 @@ def apply_monthly_qm_pcp(
         for col in value_cols:
             obs_q = obs_quantiles[month][col]
             mod_q = model_quantiles[month][col]
+            w_mod = (
+                model_wet_thresholds[month][col]
+                if model_wet_thresholds is not None
+                else zero_threshold
+            )
 
-            month_vals = corrected.loc[month_mask, col].to_numpy()
-            wet_mask = month_vals >= zero_threshold
+            month_vals = corrected.loc[month_mask, col].to_numpy(dtype=float)
+            wet_mask = month_vals >= w_mod
             out = np.zeros_like(month_vals, dtype=float)
 
             if wet_mask.any():
-                out[wet_mask] = np.interp(
-                    month_vals[wet_mask],
-                    mod_q,
-                    obs_q,
-                    left=obs_q[0],
-                    right=obs_q[-1],
-                )
-                out = np.maximum(out, 0.0)
+                x = month_vals[wet_mask]
+                y = np.interp(x, mod_q, obs_q, left=obs_q[0], right=obs_q[-1])
+                if tail_extrapolation == "linear":
+                    hi_mask = x > mod_q[-1]
+                    if np.any(hi_mask):
+                        y[hi_mask] = x[hi_mask] + (obs_q[-1] - mod_q[-1])
+                out[wet_mask] = np.maximum(y, 0.0)
 
             corrected.loc[month_mask, col] = out
 
@@ -479,22 +817,18 @@ def format_output_lines(spec: VariableSpec, df: pd.DataFrame, num_sites: int) ->
 
 def output_directory(input_dir: Path, method: str, output_root: Optional[Path] = None) -> Path:
     """Resolve the output directory for a bias-correction method."""
-    if output_root is not None:
-        if method == "monthly_ls":
-            return output_root / f"{input_dir.name}_corrected"
-        if method == "pentad_ls":
-            return output_root / f"{input_dir.name}_corrected_pentad"
-        if method == "qm":
-            return output_root / f"{input_dir.name}_corrected_QM"
+    suffix_map = {
+        "monthly_ls": "_corrected",
+        "pentad_ls": "_corrected_pentad",
+        "qm": "_corrected_QM",
+        "eqm_lin": "_corrected_EQMLIN",
+    }
+    if method not in suffix_map:
         raise ValueError(f"Unsupported method: {method}")
-
-    if method == "monthly_ls":
-        return Path(f"{input_dir}_corrected")
-    if method == "pentad_ls":
-        return Path(f"{input_dir}_corrected_pentad")
-    if method == "qm":
-        return Path(f"{input_dir}_corrected_QM")
-    raise ValueError(f"Unsupported method: {method}")
+    suffix = suffix_map[method]
+    if output_root is not None:
+        return output_root / f"{input_dir.name}{suffix}"
+    return Path(f"{input_dir}{suffix}")
 
 
 def process_one_method_variable(
@@ -508,6 +842,10 @@ def process_one_method_variable(
     num_quantiles: int,
     zero_threshold: float,
     output_root: Optional[Path] = None,
+    qm_scope: str = DEFAULT_QM_SCOPE,
+    wet_day_freq_adjust: bool = True,
+    tail_extrapolation: str = DEFAULT_TAIL_EXTRAPOLATION,
+    eqmlin_qthresh: Optional[float] = None,
 ) -> List[Path]:
     """Run one bias-correction method for one variable and return written file paths."""
     obs_file = Path(obs_file_override) if obs_file_override else Path(spec.obs_file)
@@ -526,6 +864,11 @@ def process_one_method_variable(
     print(f"Stations: {num_sites}")
     print(f"Model files: {len(model_files)}")
     print(f"Reference years: {ref_start}-{ref_end}")
+    if method in {"qm", "eqm_lin"}:
+        print(
+            f"QM options: scope={qm_scope}, wet_day_freq_adjust={wet_day_freq_adjust}, "
+            f"tail_extrapolation={tail_extrapolation}, eqmlin_qthresh={eqmlin_qthresh or 'auto-cv'}"
+        )
     print("=" * 90)
 
     obs_df, obs_header, value_cols = parse_variable_file(spec, obs_file, num_sites)
@@ -538,13 +881,7 @@ def process_one_method_variable(
     out_dir = output_directory(input_dir, method, output_root=output_root)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Precompute observed quantiles once for QM methods.
-    obs_quantiles = None
-    if method == "qm":
-        if spec.name == "pcp":
-            obs_quantiles = build_monthly_quantiles_pcp(obs_ref, value_cols, num_quantiles, zero_threshold)
-        else:
-            obs_quantiles = build_monthly_quantiles_temp(obs_ref, value_cols, num_quantiles)
+    is_pcp = spec.name == "pcp"
 
     written_paths: List[Path] = []
     for i, model_path_str in enumerate(model_files, start=1):
@@ -571,24 +908,49 @@ def process_one_method_variable(
                 corrected_df = apply_ls(model_df, factors, value_cols, period_col, spec.ls_mode)
 
             elif method == "qm":
-                assert obs_quantiles is not None
-                if spec.name == "pcp":
-                    model_quantiles = build_monthly_quantiles_pcp(model_ref, value_cols, num_quantiles, zero_threshold)
-                    corrected_df = apply_monthly_qm_pcp(
-                        model_df=model_df,
-                        obs_quantiles=obs_quantiles,
-                        model_quantiles=model_quantiles,
-                        value_cols=value_cols,
-                        zero_threshold=zero_threshold,
-                    )
+                corrected_df = apply_qm_or_eqmlin(
+                    obs_ref=obs_ref,
+                    model_ref=model_ref,
+                    model_df=model_df,
+                    value_cols=value_cols,
+                    is_pcp=is_pcp,
+                    qm_scope=qm_scope,
+                    num_quantiles=num_quantiles,
+                    zero_threshold=zero_threshold,
+                    wet_day_freq_adjust=wet_day_freq_adjust,
+                    tail_extrapolation=tail_extrapolation,
+                    q_thresh=None,
+                )
+
+            elif method == "eqm_lin":
+                n_q = max(int(num_quantiles), DEFAULT_EQMLIN_NUM_QUANTILES)
+                if eqmlin_qthresh is not None:
+                    q_thresh = float(eqmlin_qthresh)
                 else:
-                    model_quantiles = build_monthly_quantiles_temp(model_ref, value_cols, num_quantiles)
-                    corrected_df = apply_monthly_qm_temp(
-                        model_df=model_df,
-                        obs_quantiles=obs_quantiles,
-                        model_quantiles=model_quantiles,
+                    q_thresh = select_eqmlin_threshold_cv(
+                        obs_ref=obs_ref,
+                        model_ref=model_ref,
                         value_cols=value_cols,
+                        is_pcp=is_pcp,
+                        qm_scope=qm_scope,
+                        zero_threshold=zero_threshold,
+                        num_quantiles=n_q,
+                        wet_day_freq_adjust=wet_day_freq_adjust,
                     )
+                    print(f"  EQM-LIN CV-selected Q_thresh={q_thresh:.2f}")
+                corrected_df = apply_qm_or_eqmlin(
+                    obs_ref=obs_ref,
+                    model_ref=model_ref,
+                    model_df=model_df,
+                    value_cols=value_cols,
+                    is_pcp=is_pcp,
+                    qm_scope=qm_scope,
+                    num_quantiles=n_q,
+                    zero_threshold=zero_threshold,
+                    wet_day_freq_adjust=wet_day_freq_adjust,
+                    tail_extrapolation="linear",
+                    q_thresh=q_thresh,
+                )
             else:
                 raise ValueError(f"Unsupported method: {method}")
 
@@ -615,8 +977,15 @@ def run_bias_correction(config: Optional[BiasCorrectionConfig] = None) -> Dict[s
 
     if cfg.variable not in {"pcp", "tmp", "both"}:
         raise ValueError("Invalid variable from config/CLI. Use pcp, tmp, or both.")
-    if cfg.method not in {"monthly_ls", "pentad_ls", "qm", "all"}:
-        raise ValueError("Invalid method from config/CLI. Use monthly_ls, pentad_ls, qm, or all.")
+    valid_methods = set(ALL_BIAS_METHODS) | {"all"}
+    if cfg.method not in valid_methods:
+        raise ValueError(
+            f"Invalid method from config/CLI: {cfg.method!r}. Use {', '.join(ALL_BIAS_METHODS)}, or all."
+        )
+    if cfg.qm_scope not in ALL_QM_SCOPES:
+        raise ValueError(f"Invalid qm_scope: {cfg.qm_scope!r}. Use 'monthly' or 'overall'.")
+    if cfg.tail_extrapolation not in ALL_TAIL_MODES:
+        raise ValueError(f"Invalid tail_extrapolation: {cfg.tail_extrapolation!r}. Use 'linear' or 'clamp'.")
 
     input_dir = Path(cfg.input_dir)
     if not input_dir.exists():
@@ -657,6 +1026,10 @@ def run_bias_correction(config: Optional[BiasCorrectionConfig] = None) -> Dict[s
                 num_quantiles=int(cfg.num_quantiles),
                 zero_threshold=float(cfg.zero_threshold),
                 output_root=output_root,
+                qm_scope=cfg.qm_scope,
+                wet_day_freq_adjust=bool(cfg.wet_day_freq_adjust),
+                tail_extrapolation=cfg.tail_extrapolation,
+                eqmlin_qthresh=cfg.eqmlin_qthresh,
             )
             method_outputs.extend(written)
         outputs[method] = method_outputs
@@ -685,7 +1058,7 @@ def add_bias_correction_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--method",
-        choices=["monthly_ls", "pentad_ls", "qm", "all"],
+        choices=["monthly_ls", "pentad_ls", "qm", "eqm_lin", "all"],
         default=None,
         help="Bias correction method (default: all).",
     )
@@ -700,7 +1073,7 @@ def add_bias_correction_arguments(parser: argparse.ArgumentParser) -> None:
         help=(
             "Optional parent directory for method output folders. "
             "When omitted, writes sibling folders <input-dir>_corrected, "
-            "<input-dir>_corrected_pentad, and <input-dir>_corrected_QM."
+            "<input-dir>_corrected_pentad, <input-dir>_corrected_QM, and <input-dir>_corrected_EQMLIN."
         ),
     )
     parser.add_argument(
@@ -735,7 +1108,39 @@ def add_bias_correction_arguments(parser: argparse.ArgumentParser) -> None:
         "--zero-threshold",
         type=float,
         default=None,
-        help=f"Precipitation dry-day threshold for QM (default: {DEFAULT_ZERO_THRESHOLD}).",
+        help=f"Observed precipitation wet-day threshold for QM/EQM-LIN (default: {DEFAULT_ZERO_THRESHOLD}).",
+    )
+    parser.add_argument(
+        "--qm-scope",
+        choices=ALL_QM_SCOPES,
+        default=None,
+        help=f"Quantile mapping calibration scope: 'monthly' or 'overall' (default: {DEFAULT_QM_SCOPE}).",
+    )
+    parser.add_argument(
+        "--no-wet-day-freq-adjust",
+        action="store_true",
+        help=(
+            "Disable wet-day frequency adjustment (w_mod = Q_mod(p0_obs)) for precipitation QM/EQM-LIN. "
+            "Not recommended when model drizzle frequency exceeds observed wet-day frequency."
+        ),
+    )
+    parser.add_argument(
+        "--tail-extrapolation",
+        choices=ALL_TAIL_MODES,
+        default=None,
+        help=(
+            "Out-of-range tail handling for QM beyond calibration min/max: "
+            "'linear' (constant-offset extrapolation, default) or 'clamp'."
+        ),
+    )
+    parser.add_argument(
+        "--eqmlin-qthresh",
+        type=float,
+        default=None,
+        help=(
+            "Optional fixed quantile threshold in (0, 1) for EQM-LIN linear tail transition "
+            "(default: auto-selected via 5-fold contiguous-year CV minimizing MAE95 over [0.65, 0.95])."
+        ),
     )
     parser.add_argument(
         "--num-sites-pcp",
@@ -784,6 +1189,19 @@ def build_bias_config_from_args(args: argparse.Namespace) -> BiasCorrectionConfi
     if zero_threshold is None:
         zero_threshold = nested_get(config, ["qm", "zero_threshold"], DEFAULT_BIAS_CONFIG["qm"]["zero_threshold"])
 
+    qm_scope = args.qm_scope or nested_get(config, ["qm", "scope"], DEFAULT_BIAS_CONFIG["qm"]["scope"])
+    wet_day_freq_adjust = nested_get(
+        config, ["qm", "wet_day_freq_adjust"], DEFAULT_BIAS_CONFIG["qm"]["wet_day_freq_adjust"]
+    )
+    if args.no_wet_day_freq_adjust:
+        wet_day_freq_adjust = False
+    tail_extrapolation = args.tail_extrapolation or nested_get(
+        config, ["qm", "tail_extrapolation"], DEFAULT_BIAS_CONFIG["qm"]["tail_extrapolation"]
+    )
+    eqmlin_qthresh = args.eqmlin_qthresh
+    if eqmlin_qthresh is None:
+        eqmlin_qthresh = nested_get(config, ["qm", "eqmlin_qthresh"], DEFAULT_BIAS_CONFIG["qm"]["eqmlin_qthresh"])
+
     auto_detect_sites = nested_get(config, ["auto_detect_sites"], DEFAULT_BIAS_CONFIG["auto_detect_sites"])
     if args.no_auto_detect_sites:
         auto_detect_sites = False
@@ -802,6 +1220,10 @@ def build_bias_config_from_args(args: argparse.Namespace) -> BiasCorrectionConfi
         ref_end=int(ref_end),
         num_quantiles=int(num_quantiles),
         zero_threshold=float(zero_threshold),
+        qm_scope=str(qm_scope),
+        wet_day_freq_adjust=bool(wet_day_freq_adjust),
+        tail_extrapolation=str(tail_extrapolation),
+        eqmlin_qthresh=float(eqmlin_qthresh) if eqmlin_qthresh is not None else None,
         num_sites_pcp=args.num_sites_pcp,
         num_sites_tmp=args.num_sites_tmp,
         default_num_sites_pcp=int(config_sites_pcp),

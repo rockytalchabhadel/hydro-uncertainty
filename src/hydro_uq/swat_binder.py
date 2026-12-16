@@ -26,6 +26,7 @@ DEFAULT_BC_MAP: Dict[str, str] = {
     "GDDP_CMIP6_PCP_TMP_corrected": "LS_monthly",
     "GDDP_CMIP6_PCP_TMP_corrected_pentad": "LS_pentad",
     "GDDP_CMIP6_PCP_TMP_corrected_QM": "QM",
+    "GDDP_CMIP6_PCP_TMP_corrected_EQMLIN": "EQM_LIN",
 }
 
 DEFAULT_START_DATE = "1985-01-01"

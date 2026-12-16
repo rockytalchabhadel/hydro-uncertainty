@@ -6,7 +6,7 @@ A clean, modular, end-to-end Python pipeline for **CMIP6 climate forcing prepara
 
 1. **Climate Data Preparation (`hydro_uq.climate`)** — End-to-end SWAT climate forcing generation and bias correction:
    - **NASA NEX-GDDP-CMIP6 Downloader** (`climate/cmip6_download.py`): Downloads daily precipitation (`pr`, converted to mm/day) and min/max temperature (`tasmax`, `tasmin`, converted to °C) from Google Earth Engine (`NASA/GDDP-CMIP6`) across 30 CMIP6 GCMs and SSP scenarios (`ssp245`, `ssp585`), stitching historical (1981–2014) and future (2015–2100) periods at station coordinates read from SWAT `pcp1.pcp` / `tmp1.tmp` template headers.
-   - **Unified SWAT Bias Correction** (`climate/bias_correction.py`): Bias-corrects SWAT-format `.pcp` and `.tmp` ensembles against observed station files using **Monthly Linear Scaling** (`monthly_ls`), **Pentad (5-day) Linear Scaling** (`pentad_ls`), and **Monthly Empirical Quantile Mapping** (`qm`), with automatic station-count detection and JSON/YAML configuration support.
+   - **Unified SWAT Bias Correction** (`climate/bias_correction.py`): Bias-corrects SWAT-format `.pcp` and `.tmp` ensembles against observed station files using **Monthly Linear Scaling** (`monthly_ls`), **Pentad (5-day) Linear Scaling** (`pentad_ls`), **Empirical Quantile Mapping** (`qm`, with wet-day frequency adjustment and non-clamping linear tail extrapolation), and **Hybrid Empirical Quantile Mapping for Extremes** (`eqm_lin`, Holthuijzen et al., 2022; Rahimi, Talchabhadel et al., 2024, *Earth's Future*, `10.1029/2024EF004531`), with automatic station-count detection, `--qm-scope {monthly,overall}`, and JSON/YAML configuration support.
 
 2. **SWAT Output Binding (`hydro_uq.swat_binder`)** — After SWAT simulations complete across GCMs, SSPs, bias-correction methods, and hydrologic model parameterizations, binds all daily `.rch` files in parallel into a single combined `mega_data.parquet` (and chunked `mega_data.csv`) ready for uncertainty quantification and plotting.
 
@@ -46,7 +46,7 @@ hydro-uncertainty/
 │       ├── cli.py              # `hydro-uq` CLI (`download-cmip6`, `bias-correct`, `bind-swat`, `run`, `uq`, `plot`, `plot-multi-area`)
 │       ├── climate/
 │       │   ├── cmip6_download.py   # NASA/GDDP-CMIP6 GEE downloader -> SWAT .pcp / .tmp
-│       │   └── bias_correction.py  # Unified SWAT bias correction (monthly_ls, pentad_ls, qm)
+│       │   └── bias_correction.py  # Unified SWAT bias correction (monthly_ls, pentad_ls, qm, eqm_lin)
 │       ├── uq/
 │       │   ├── hierarchical.py # Hierarchical (HDMR/Sobol-style) variance decomposition
 │       │   ├── random_forest.py# Random Forest CV R^2, importance, optional TreeSHAP
@@ -126,10 +126,10 @@ hydro-uq download-cmip6 \
 
 *(Pass `--models ACCESS-CM2 GFDL-ESM4` to download a subset, `--ee-project YOUR_PROJECT` if required by your Earth Engine account, or `--skip-existing` to resume an interrupted run.)*
 
-Apply unified bias correction (`monthly_ls`, `pentad_ls`, `qm`, or `all`) to the downloaded `.pcp` and `.tmp` files:
+Apply unified bias correction (`monthly_ls`, `pentad_ls`, `qm`, `eqm_lin`, or `all`) to the downloaded `.pcp` and `.tmp` files:
 
 ```bash
-# Run all 3 bias-correction methods for both precip and temp
+# Run all 4 bias-correction methods for both precip and temp
 hydro-uq bias-correct \
   --variable both \
   --method all \
@@ -137,12 +137,15 @@ hydro-uq bias-correct \
   --obs-pcp path/to/pcp1.pcp \
   --obs-tmp path/to/tmp1.tmp
 
+# Or run EQM-LIN alone (auto 5-fold CV Q_thresh, or fixed --eqmlin-qthresh 0.90)
+hydro-uq bias-correct --variable both --method eqm_lin --qm-scope monthly
+
 # Or generate and use a JSON/YAML config file
 hydro-uq bias-correct --write-config-template bias_config.json
 hydro-uq bias-correct --config bias_config.json
 ```
 
-Outputs are written to `<input-dir>_corrected` (Monthly LS), `<input-dir>_corrected_pentad` (Pentad LS), and `<input-dir>_corrected_QM` (Empirical QM), or inside a custom parent directory if `--output-dir` is provided.
+Outputs are written to `<input-dir>_corrected` (Monthly LS), `<input-dir>_corrected_pentad` (Pentad LS), `<input-dir>_corrected_QM` (Empirical QM with wet-day frequency adjustment), and `<input-dir>_corrected_EQMLIN` (EQM-LIN), or inside a custom parent directory if `--output-dir` is provided.
 
 ### 1. Bind SWAT Simulation Outputs (`*.rch` -> `mega_data.parquet`)
 

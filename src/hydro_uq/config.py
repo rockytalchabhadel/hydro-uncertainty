@@ -93,12 +93,13 @@ SSP_COLORS: Dict[str, str] = {
     "ssp585": "red",
 }
 
-BC_DESIRED_ORDER: List[str] = ["NEX-GDDP-CMIP6", "LS_monthly", "LS_pentad", "QM"]
+BC_DESIRED_ORDER: List[str] = ["NEX-GDDP-CMIP6", "LS_monthly", "LS_pentad", "QM", "EQM_LIN"]
 BC_DISPLAY_LABELS: Dict[str, str] = {
     "NEX-GDDP-CMIP6": "NEX-GDDP-CMIP6",
     "LS_monthly": "LS Monthly",
     "LS_pentad": "LS Pentad",
     "QM": "QM",
+    "EQM_LIN": "EQM-LIN",
 }
 
 EFFECT_COLORS: Dict[str, str] = {
