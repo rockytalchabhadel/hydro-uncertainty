@@ -66,10 +66,10 @@ CASE_DISPLAY: Dict[str, str] = {
 
 CASE_SHORT_LABELS: Dict[str, str] = {
     "historical": "Historical",
-    "future1_ssp245": "F1 SSP245",
-    "future1_ssp585": "F1 SSP585",
-    "future2_ssp245": "F2 SSP245",
-    "future2_ssp585": "F2 SSP585",
+    "future1_ssp245": "F1 SSP2-4.5",
+    "future1_ssp585": "F1 SSP5-8.5",
+    "future2_ssp245": "F2 SSP2-4.5",
+    "future2_ssp585": "F2 SSP5-8.5",
 }
 
 CASE_COLORS: Dict[str, str] = {
@@ -91,6 +91,11 @@ CASE_LINE_STYLES: Dict[str, str] = {
 SSP_COLORS: Dict[str, str] = {
     "ssp245": "blue",
     "ssp585": "red",
+}
+
+SSP_DISPLAY_LABELS: Dict[str, str] = {
+    "ssp245": "SSP2-4.5",
+    "ssp585": "SSP5-8.5",
 }
 
 BC_DESIRED_ORDER: List[str] = ["NEX-GDDP-CMIP6", "LS_monthly", "LS_pentad", "QM", "EQM_LIN"]

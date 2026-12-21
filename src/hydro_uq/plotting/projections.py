@@ -10,7 +10,7 @@ from matplotlib.lines import Line2D
 import numpy as np
 import pandas as pd
 
-from hydro_uq.config import BC_DESIRED_ORDER, BC_DISPLAY_LABELS, SSP_COLORS
+from hydro_uq.config import BC_DESIRED_ORDER, BC_DISPLAY_LABELS, SSP_COLORS, SSP_DISPLAY_LABELS
 from hydro_uq.data import normalize_ensemble_columns, resolve_station_label
 from hydro_uq.plotting.style import configure_theme
 
@@ -83,9 +83,10 @@ def _plot_ssp_panel(
         if proj_stats.empty:
             continue
         color = SSP_COLORS.get(ssp, "tab:purple")
+        ssp_label = SSP_DISPLAY_LABELS.get(ssp, ssp)
         ax.fill_between(proj_stats["year"], proj_stats["p5"], proj_stats["p95"], color=color, alpha=0.2)
-        ax.plot(proj_stats["year"], proj_stats["mean"], color=color, linewidth=1.6, label=ssp)
-        handles.append(Line2D([0], [0], color=color, lw=1.8, label=ssp))
+        ax.plot(proj_stats["year"], proj_stats["mean"], color=color, linewidth=1.6, label=ssp_label)
+        handles.append(Line2D([0], [0], color=color, lw=1.8, label=ssp_label))
 
     ax.axvline(x=historical_end_year, color="black", linestyle="--", linewidth=0.8, alpha=0.5)
     min_yr = int(df_agg["year"].min()) if not df_agg.empty else 1985

@@ -327,3 +327,249 @@ def plot_uq_temporal_comparisons(
             saved_files.append(target)
 
     return saved_files
+
+
+def plot_multi_area_uq_temporal_comparisons(
+    area_uq_dirs: Dict[str, str | Path],
+    output_dir: str | Path,
+    dpi: int = 600,
+) -> List[Path]:
+    """Generate 3x3 (watersheds x UQ methods) temporal comparison plots for each scale.
+
+    Rows correspond to watersheds and columns correspond to UQ methods
+    (Hierarchical, Random Forest, GAM Spline), producing one combined figure
+    per temporal scale (monthly_mean, monthly_max, seasonal_mean, seasonal_max,
+    annual_mean, annual_max, doy).
+    """
+    configure_theme(font_size=13)
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    method_display_order = ["Hierarchical", "Random Forest", "GAM Spline"]
+    area_records: List[Dict] = []
+
+    for area_label, uq_dir in area_uq_dirs.items():
+        uq_path = Path(uq_dir)
+        methods_map: Dict[str, pd.DataFrame] = {}
+
+        hier_df = normalize_uq_q_column(load_csv_safe(uq_path / "hierarchical_uncertainty_all_scales.csv"))
+        if not hier_df.empty:
+            methods_map["Hierarchical"] = hier_df[hier_df["effect"] != "Residual"].copy()
+
+        nl_frames = _load_nonlinear_frames(uq_path)
+        if "random_forest" in nl_frames:
+            methods_map["Random Forest"] = nl_frames["random_forest"]
+        if "gam_spline" in nl_frames:
+            methods_map["GAM Spline"] = nl_frames["gam_spline"]
+
+        if not methods_map:
+            print(f"  Skipping '{area_label}': no UQ results found in {uq_path}.")
+            continue
+
+        q_vars = sorted(
+            set().union(*[set(df["Q"].dropna().astype(str)) for df in methods_map.values()])
+        )
+        if not q_vars:
+            continue
+
+        area_records.append(
+            {
+                "label": area_label,
+                "q_var": q_vars[0],
+                "methods": methods_map,
+            }
+        )
+
+    if not area_records:
+        return []
+
+    all_dfs = [df for rec in area_records for df in rec["methods"].values()]
+    effect_order, labels, effect_colors = build_effect_order(all_dfs)
+
+    present_methods = [
+        m for m in method_display_order if any(m in rec["methods"] for rec in area_records)
+    ]
+    if not present_methods:
+        return []
+
+    n_rows = len(area_records)
+    n_cols = len(present_methods)
+    saved_files: List[Path] = []
+
+    for scale_name, base_filename in SCALE_OUTPUT_FILENAMES.items():
+        is_seasonal = "seasonal" in scale_name
+        is_annual = "annual" in scale_name
+        is_doy = scale_name == "doy"
+        is_monthly = "monthly" in scale_name
+
+        # Collect scale-filtered frames per (area, method)
+        scale_grid: List[List[pd.DataFrame]] = []
+        unit_series_list: List[pd.Series] = []
+        for rec in area_records:
+            row_dfs: List[pd.DataFrame] = []
+            for m_name in present_methods:
+                df_m = rec["methods"].get(m_name, pd.DataFrame())
+                if not df_m.empty:
+                    sub = df_m[(df_m["scale"] == scale_name) & (df_m["Q"] == rec["q_var"])]
+                    sub = _add_unit_key(sub, scale_name) if not sub.empty else pd.DataFrame()
+                else:
+                    sub = pd.DataFrame()
+                if not sub.empty:
+                    unit_series_list.append(sub["unit_key"].dropna())
+                row_dfs.append(sub)
+            scale_grid.append(row_dfs)
+
+        if not unit_series_list:
+            continue
+
+        all_unit_keys = pd.concat(unit_series_list, ignore_index=True)
+        if all_unit_keys.empty:
+            continue
+
+        if is_monthly:
+            units = sorted({int(m) for m in all_unit_keys.unique()})
+            x_pos = np.arange(len(units))
+            x_ticklabels = [calendar.month_abbr[m] for m in units]
+            x_label = "Month"
+        elif is_seasonal:
+            present = set(all_unit_keys.astype(str).unique())
+            units = [s for s in SEASON_ORDER if s in present]
+            x_pos = np.arange(len(units))
+            x_ticklabels = units
+            x_label = "Season"
+        elif is_annual:
+            units = sorted({int(y) for y in all_unit_keys.unique()})
+            x_pos = np.arange(len(units))
+            x_ticklabels = None
+            x_label = "Year"
+        else:
+            units = sorted({int(d) for d in all_unit_keys.unique()})
+            x_pos = np.arange(len(units))
+            x_ticklabels = None
+            x_label = "Day of Year"
+
+        fig, axes = plt.subplots(
+            n_rows,
+            n_cols,
+            figsize=(5.3 * n_cols, 3.2 * n_rows),
+            sharex="col",
+            sharey="row",
+            squeeze=False,
+        )
+
+        for r_idx, rec in enumerate(area_records):
+            for c_idx, m_name in enumerate(present_methods):
+                ax = axes[r_idx, c_idx]
+                df_cell = scale_grid[r_idx][c_idx]
+                if not df_cell.empty:
+                    y_arr = _get_effect_series(df_cell, units, "unit_key", effect_order)
+                    if is_seasonal or len(units) == 1:
+                        bottom = np.zeros(len(x_pos), dtype=float)
+                        for i in range(len(labels)):
+                            ax.bar(
+                                x_pos,
+                                y_arr[i],
+                                bottom=bottom,
+                                color=effect_colors[i],
+                                alpha=0.85,
+                                width=0.68,
+                            )
+                            bottom += y_arr[i]
+                    else:
+                        ax.stackplot(x_pos, y_arr, colors=effect_colors, alpha=0.82)
+
+                if r_idx == 0:
+                    ax.set_title(m_name, fontsize=16, fontweight="bold", pad=10)
+                if c_idx == 0:
+                    ax.set_ylabel(rec["label"], fontsize=14, fontweight="bold", labelpad=8)
+
+                ax.set_ylim(0, 1)
+                ax.set_yticks(np.arange(0, 1.1, 0.2))
+                ax.tick_params(axis="y", labelsize=11.5)
+                ax.grid(axis="y", linestyle="--", alpha=0.45)
+
+                if is_monthly or is_seasonal or len(units) == 1:
+                    ax.set_xlim(-0.5, len(units) - 0.5)
+                    ax.set_xticks(x_pos)
+                    if r_idx == n_rows - 1:
+                        ax.set_xticklabels(
+                            x_ticklabels if x_ticklabels else [str(u) for u in units],
+                            fontsize=11,
+                        )
+                elif is_annual:
+                    ax.set_xlim(0, max(1, len(units) - 1))
+                    tick_indices = [i for i, yr in enumerate(units) if yr % 20 == 0]
+                    if not tick_indices:
+                        step = max(1, len(units) // 5)
+                        tick_indices = list(range(0, len(units), step))
+                    ax.set_xticks(tick_indices)
+                    if r_idx == n_rows - 1:
+                        ax.set_xticklabels([str(units[i]) for i in tick_indices], fontsize=11.5)
+                elif is_doy:
+                    ax.set_xlim(0, max(1, len(units) - 1))
+                    step = 50 if len(units) > 60 else max(1, len(units) // 6)
+                    tick_indices = list(range(0, len(units), step))
+                    ax.set_xticks(tick_indices)
+                    if r_idx == n_rows - 1:
+                        ax.set_xticklabels([str(units[i]) for i in tick_indices], fontsize=11.5)
+
+        fig.tight_layout(w_pad=1.2, h_pad=0.9)
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        inv = fig.transFigure.inverted()
+        fig_w = fig.get_figwidth()
+        fig_h = fig.get_figheight()
+
+        x_center = 0.5 * (axes[0, 0].get_position().x0 + axes[0, -1].get_position().x1)
+        y_center = 0.5 * (axes[-1, 0].get_position().y0 + axes[0, 0].get_position().y1)
+        left_x = min(
+            inv.transform((ax.get_tightbbox(renderer).x0, 0.0))[0]
+            for ax in axes[:, 0]
+        )
+        bottom_y = min(
+            inv.transform((0.0, ax.get_tightbbox(renderer).y0))[1]
+            for ax in axes[-1, :]
+        )
+
+        fig.supylabel(
+            "Fraction of Explained Variance",
+            fontsize=15,
+            x=left_x - 0.14 / fig_w,
+            y=y_center,
+            ha="right",
+        )
+        supxlabel = fig.supxlabel(
+            x_label,
+            fontsize=15,
+            x=x_center,
+            y=bottom_y - 0.12 / fig_h,
+            va="top",
+        )
+        fig.canvas.draw()
+        label_bottom_y = inv.transform((0.0, supxlabel.get_window_extent(renderer).y0))[1]
+
+        handles = [
+            mpatches.Patch(facecolor=effect_colors[i], edgecolor="black", label=labels[i])
+            for i in range(len(labels))
+        ]
+        fig.legend(
+            handles=handles,
+            loc="upper center",
+            bbox_to_anchor=(x_center, label_bottom_y - 0.14 / fig_h),
+            ncol=len(handles),
+            fontsize=12,
+            frameon=True,
+            title="Uncertainty Source",
+            title_fontsize=12.5,
+            columnspacing=1.2,
+            handletextpad=0.5,
+        )
+
+        stem = Path(base_filename).stem
+        out_file = out_path / f"{stem}_all_areas.png"
+        plt.savefig(out_file, dpi=dpi, bbox_inches="tight")
+        plt.close(fig)
+        saved_files.append(out_file)
+        print(f"  Saved multi-area temporal UQ comparison -> {out_file}")
+
+    return saved_files

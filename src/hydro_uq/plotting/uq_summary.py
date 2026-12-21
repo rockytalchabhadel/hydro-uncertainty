@@ -84,14 +84,11 @@ def _prepare_summary(df_clean: pd.DataFrame, is_nonlinear: bool = False) -> pd.D
     return df_summary.drop(columns=["comp_sum"])
 
 
-def plot_uq_summary(
+def _load_method_summaries(
     uq_dir: str | Path,
-    output_file: str | Path,
     nonlinear_dir: Optional[str | Path] = None,
-    dpi: int = 600,
-) -> Optional[Path]:
-    """Generate two-row UQ summary bar chart across all available scales and methods."""
-    configure_theme()
+) -> List[Dict]:
+    """Load and summarize Hierarchical, Random Forest, and GAM Spline UQ tables."""
     uq_path = Path(uq_dir)
     nl_path = Path(nonlinear_dir) if nonlinear_dir else uq_path
 
@@ -200,8 +197,7 @@ def plot_uq_summary(
             )
 
     if not method_specs:
-        print(f"  Skipping UQ summary plot: no valid UQ CSV files found in {uq_path}.")
-        return None
+        return []
 
     method_summaries = []
     for spec in method_specs:
@@ -222,6 +218,23 @@ def plot_uq_summary(
                 .rename(columns={"frac_of_total": "explained_total"})
             )
         method_summaries.append({**spec, "summary": summary, "explained_total": explained})
+
+    return method_summaries
+
+
+def plot_uq_summary(
+    uq_dir: str | Path,
+    output_file: str | Path,
+    nonlinear_dir: Optional[str | Path] = None,
+    dpi: int = 600,
+) -> Optional[Path]:
+    """Generate two-row UQ summary bar chart across all available scales and methods."""
+    configure_theme()
+    uq_path = Path(uq_dir)
+    method_summaries = _load_method_summaries(uq_path, nonlinear_dir=nonlinear_dir)
+    if not method_summaries:
+        print(f"  Skipping UQ summary plot: no valid UQ CSV files found in {uq_path}.")
+        return None
 
     q_vars = sorted(
         set().union(*[set(s["summary"]["Q"].dropna().astype(str).unique()) for s in method_summaries])
@@ -301,7 +314,8 @@ def plot_uq_summary(
                 )
                 bottom += np.asarray(vals, dtype=float)
 
-        ax_top.set_title(q_var, fontsize=12, fontweight="bold")
+        if len(q_vars) > 1 or q_var != "Q":
+            ax_top.set_title(q_var, fontsize=12, fontweight="bold")
         ax_top.set_ylim(0, max(1.05, explained_max * 1.05))
         ax_top.set_yticks(np.arange(0, 1.1, 0.2))
         ax_top.tick_params(axis="x", labelbottom=False)
@@ -351,4 +365,237 @@ def plot_uq_summary(
     plt.savefig(out_path, dpi=dpi, bbox_inches="tight")
     plt.close(fig)
     print(f"  Saved UQ summary plot -> {out_path}")
+    return out_path
+
+
+def plot_multi_area_uq_summary(
+    area_uq_dirs: Dict[str, str | Path],
+    output_file: str | Path,
+    dpi: int = 600,
+) -> Optional[Path]:
+    """Generate a combined 2-row x N-column UQ summary comparison across watersheds.
+
+    Each column corresponds to one watershed:
+      - Top row: Explained Variance (Hierarchical) / Grouped CV R^2 (RF, GAM)
+      - Bottom row: Normalized Explained Variance Composition across factors & interactions
+    """
+    configure_theme()
+
+    loaded_areas: List[Dict] = []
+    for area_label, uq_dir in area_uq_dirs.items():
+        summaries = _load_method_summaries(uq_dir)
+        if not summaries:
+            print(f"  Skipping '{area_label}': no valid UQ CSV files found in {uq_dir}.")
+            continue
+        q_vars = sorted(
+            set().union(*[set(s["summary"]["Q"].dropna().astype(str).unique()) for s in summaries])
+        )
+        if not q_vars:
+            continue
+        loaded_areas.append(
+            {
+                "label": area_label,
+                "q_var": q_vars[0],
+                "method_summaries": summaries,
+            }
+        )
+
+    if not loaded_areas:
+        return None
+
+    present_scales = set().union(
+        *[
+            set(s["summary"]["scale"].dropna().astype(str).unique())
+            for area in loaded_areas
+            for s in area["method_summaries"]
+        ]
+    )
+    scale_order = [s for s in ALL_SCALES if s in present_scales]
+    scale_order.extend(s for s in sorted(present_scales) if s not in scale_order)
+
+    present_effects = set().union(
+        *[
+            set(s["summary"]["effect"].dropna().astype(str))
+            for area in loaded_areas
+            for s in area["method_summaries"]
+        ]
+    )
+    main_effects = [e for e in FACTOR_DISPLAY_ORDER if e in present_effects]
+    inter_effects = [
+        e for e in ["Combination (2-way)", "Combination (3-way)", "Combination (4-way)"]
+        if e in present_effects
+    ]
+    effects = main_effects + inter_effects
+    effect_colors = build_effect_colors(effects)
+
+    n_cols = len(loaded_areas)
+    fig, axes = plt.subplots(
+        2,
+        n_cols,
+        figsize=(5.6 * n_cols, 7.6),
+        sharex="col",
+        sharey="row",
+        squeeze=False,
+    )
+
+    x_pos = np.arange(len(scale_order))
+    scale_labels = [s.replace("_", "\n") for s in scale_order]
+    explained_max = 1.0
+
+    for c_idx, area in enumerate(loaded_areas):
+        ax_top = axes[0, c_idx]
+        ax_bot = axes[1, c_idx]
+        q_var = area["q_var"]
+        method_summaries = area["method_summaries"]
+        num_methods = len(method_summaries)
+        bar_width = 0.68 / max(num_methods, 1)
+
+        for m_idx, spec in enumerate(method_summaries):
+            df_expl = spec["explained_total"][spec["explained_total"]["Q"] == q_var]
+            offset = (m_idx - (num_methods - 1) / 2.0) * bar_width
+            vals = []
+            for scale in scale_order:
+                row = df_expl[df_expl["scale"] == scale]
+                vals.append(float(row["explained_total"].iloc[0]) if len(row) > 0 else 0.0)
+            if vals:
+                explained_max = max(explained_max, max(vals))
+            ax_top.bar(
+                x_pos + offset,
+                vals,
+                bar_width,
+                color="lightgray",
+                alpha=spec["alpha"],
+                hatch=spec["hatch"],
+                edgecolor="black",
+                linewidth=0.5,
+            )
+
+        for m_idx, spec in enumerate(method_summaries):
+            df_qm = spec["summary"][spec["summary"]["Q"] == q_var]
+            bottom = np.zeros(len(scale_order))
+            offset = (m_idx - (num_methods - 1) / 2.0) * bar_width
+            for eff in effects:
+                df_eff = df_qm[df_qm["effect"] == eff]
+                vals = []
+                for scale in scale_order:
+                    row = df_eff[df_eff["scale"] == scale]
+                    vals.append(float(row["frac_norm"].iloc[0]) if len(row) > 0 else 0.0)
+                ax_bot.bar(
+                    x_pos + offset,
+                    vals,
+                    bar_width,
+                    bottom=bottom,
+                    color=effect_colors[eff],
+                    alpha=spec["alpha"],
+                    hatch=spec["hatch"],
+                    edgecolor="black",
+                    linewidth=0.5,
+                )
+                bottom += np.asarray(vals, dtype=float)
+
+        ax_top.set_title(area["label"], fontsize=16, fontweight="bold", pad=10)
+        ax_top.set_yticks(np.arange(0, 1.1, 0.2))
+        ax_top.tick_params(axis="x", labelbottom=False)
+        ax_top.tick_params(axis="y", labelsize=12)
+        ax_top.grid(axis="y", linestyle="--", alpha=0.3, linewidth=0.7)
+
+        ax_bot.set_xticks(x_pos)
+        ax_bot.set_xticklabels(scale_labels, fontsize=11.5)
+        ax_bot.set_ylim(0, 1.05)
+        ax_bot.set_yticks(np.arange(0, 1.1, 0.2))
+        ax_bot.tick_params(axis="y", labelsize=12)
+        ax_bot.grid(axis="y", linestyle="--", alpha=0.3, linewidth=0.7)
+
+        if c_idx == 0:
+            ax_top.set_ylabel("Explained Fraction", fontsize=14)
+            ax_bot.set_ylabel("Normalized Decomposition", fontsize=14)
+
+    for c_idx in range(n_cols):
+        axes[0, c_idx].set_ylim(0, max(1.05, explained_max * 1.05))
+
+    fig.tight_layout(w_pad=1.2, h_pad=1.0)
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    inv = fig.transFigure.inverted()
+    fig_w = fig.get_figwidth()
+    fig_h = fig.get_figheight()
+    x_center = 0.5 * (axes[0, 0].get_position().x0 + axes[0, -1].get_position().x1)
+    bottom_y = min(
+        inv.transform((0.0, ax.get_tightbbox(renderer).y0))[1]
+        for ax in axes[1, :]
+    )
+
+    supxlabel = fig.supxlabel(
+        "Temporal Scale",
+        fontsize=14,
+        x=x_center,
+        y=bottom_y - 0.12 / fig_h,
+        va="top",
+    )
+    fig.canvas.draw()
+    label_bottom_y = inv.transform((0.0, supxlabel.get_window_extent(renderer).y0))[1]
+
+    # Collect unique method styles in canonical display order across areas
+    seen_methods: Dict[str, Dict] = {}
+    for area in loaded_areas:
+        for spec in area["method_summaries"]:
+            seen_methods.setdefault(spec["name"], spec)
+
+    effect_handles = [
+        mpatches.Patch(facecolor=effect_colors[e], edgecolor="black", label=effect_display_label(e))
+        for e in effects
+    ]
+    method_handles = [
+        mpatches.Patch(
+            facecolor="gray",
+            edgecolor="black",
+            alpha=spec["alpha"],
+            hatch=spec["hatch"],
+            label=name,
+        )
+        for name, spec in seen_methods.items()
+    ]
+
+    legend_top_y = label_bottom_y - 0.16 / fig_h
+    leg_factors = fig.legend(
+        handles=effect_handles,
+        loc="upper left",
+        bbox_to_anchor=(0.0, legend_top_y),
+        ncol=len(effect_handles),
+        fontsize=12,
+        frameon=True,
+        title="Uncertainty Source",
+        title_fontsize=12.5,
+        columnspacing=1.0,
+        handletextpad=0.5,
+    )
+    leg_methods = fig.legend(
+        handles=method_handles,
+        loc="upper left",
+        bbox_to_anchor=(0.5, legend_top_y),
+        ncol=len(method_handles),
+        fontsize=12,
+        frameon=True,
+        title="Uncertainty Quantification Method",
+        title_fontsize=12.5,
+        columnspacing=1.1,
+        handletextpad=0.5,
+    )
+
+    # Measure both legend boxes and center them side-by-side on a single row
+    fig.canvas.draw()
+    bb_f = inv.transform(leg_factors.get_window_extent(renderer))
+    bb_m = inv.transform(leg_methods.get_window_extent(renderer))
+    w_f = bb_f[1, 0] - bb_f[0, 0]
+    w_m = bb_m[1, 0] - bb_m[0, 0]
+    gap = 0.25 / fig_w
+    start_x = x_center - 0.5 * (w_f + gap + w_m)
+    leg_factors.set_bbox_to_anchor((start_x, legend_top_y), transform=fig.transFigure)
+    leg_methods.set_bbox_to_anchor((start_x + w_f + gap, legend_top_y), transform=fig.transFigure)
+
+    out_path = Path(output_file)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    plt.savefig(out_path, dpi=dpi, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Saved multi-area UQ summary plot -> {out_path}")
     return out_path
